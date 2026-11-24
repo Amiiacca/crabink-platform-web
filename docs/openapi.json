@@ -1,0 +1,1646 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "CrabInk API",
+    "version": "1.0.0",
+    "description": "Contract-first API specification for the CrabInk artist commission marketplace.\n\nArchitectural & Security Invariants:\n- PostgreSQL 3NF is the authoritative source of truth for users, artist profiles, commission tiers, orders, payment flags, updates, deliverables, and disputes.\n- MongoDB (`ArtistShowcase`) stores flexible creator portfolio samples, mediums, tags, style notes, and custom intake fields only; never authoritative order or payment state.\n- Authentication uses `HttpOnly; Secure; SameSite=Strict` session cookies (`crabink_session`).\n- Every user-owned or order-scoped endpoint enforces authentication and row-level authorization (BOLA prevention); acting user IDs (`client_id`, `artist_id`, `author_id`, `opened_by_user_id`) are always derived from `req.user.id`, never from request payloads.\n- Deliverable `finalAssetKey` is gated until `commission_orders.final_paid = true`."
+  },
+  "servers": [
+    {
+      "url": "http://localhost:3000",
+      "description": "Local development server"
+    }
+  ],
+  "tags": [
+    { "name": "Auth", "description": "Account registration, login, and session management" },
+    { "name": "Artists", "description": "Artist profile discovery, detail views, and showcase management" },
+    { "name": "Tiers", "description": "Artist-defined commission tiers and catalog search" },
+    { "name": "Orders", "description": "Commission booking, row-level order access, and deposit payments" },
+    { "name": "Updates", "description": "Unlimited sketch, WIP progress, bonus WIP, and revision updates" },
+    { "name": "Deliverables", "description": "Watermarked previews, final balance payment, and gated final assets" },
+    { "name": "Disputes", "description": "Order dispute creation and inspection" }
+  ],
+  "paths": {
+    "/api/auth/register": {
+      "post": {
+        "tags": ["Auth"],
+        "operationId": "registerUser",
+        "summary": "Register a new CrabInk account",
+        "description": "Creates a user with a bcrypt-hashed password (cost >= 12) and sets an `HttpOnly; Secure; SameSite=Strict` session cookie. Public registration cannot assign the `ADMIN` role.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/RegisterRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Account created and session cookie issued",
+            "headers": {
+              "Set-Cookie": {
+                "description": "HttpOnly; Secure; SameSite=Strict session cookie",
+                "schema": { "type": "string" }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AuthResponse" }
+              }
+            }
+          },
+          "409": { "$ref": "#/components/responses/ConflictError" },
+          "422": { "$ref": "#/components/responses/ValidationError" }
+        }
+      }
+    },
+    "/api/auth/login": {
+      "post": {
+        "tags": ["Auth"],
+        "operationId": "loginUser",
+        "summary": "Authenticate with email and password",
+        "description": "Verifies credentials against the bcrypt hash in PostgreSQL and sets an `HttpOnly; Secure; SameSite=Strict` session cookie.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/LoginRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Authenticated and session cookie issued",
+            "headers": {
+              "Set-Cookie": {
+                "description": "HttpOnly; Secure; SameSite=Strict session cookie",
+                "schema": { "type": "string" }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AuthResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "422": { "$ref": "#/components/responses/ValidationError" }
+        }
+      }
+    },
+    "/api/auth/logout": {
+      "post": {
+        "tags": ["Auth"],
+        "operationId": "logoutUser",
+        "summary": "End the current authenticated session",
+        "security": [{ "cookieAuth": [] }],
+        "responses": {
+          "204": {
+            "description": "Session terminated and cookie cleared",
+            "headers": {
+              "Set-Cookie": {
+                "description": "Expired session cookie",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" }
+        }
+      }
+    },
+    "/api/auth/me": {
+      "get": {
+        "tags": ["Auth"],
+        "operationId": "getCurrentUser",
+        "summary": "Retrieve the currently authenticated user",
+        "security": [{ "cookieAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Authenticated user profile",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AuthResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" }
+        }
+      }
+    },
+    "/api/artists": {
+      "get": {
+        "tags": ["Artists"],
+        "operationId": "listArtists",
+        "summary": "Search and browse artists",
+        "description": "Searches artist profiles using PostgreSQL GIN full-text indexes and optional MongoDB showcase medium/tag filters.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Full-text search query matching display name, username, bio, or active tier titles/mediums",
+            "schema": { "type": "string", "maxLength": 200 }
+          },
+          {
+            "name": "medium",
+            "in": "query",
+            "description": "Filter by normalized showcase medium (e.g., watercolor, digital painting)",
+            "schema": { "type": "string", "maxLength": 60 }
+          },
+          {
+            "name": "tag",
+            "in": "query",
+            "description": "Filter by normalized showcase tag (e.g., fantasy, character-design)",
+            "schema": { "type": "string", "maxLength": 40 }
+          },
+          {
+            "name": "acceptingCommissions",
+            "in": "query",
+            "schema": { "type": "boolean" }
+          },
+          {
+            "name": "minPriceCents",
+            "in": "query",
+            "schema": { "type": "integer", "minimum": 100 }
+          },
+          {
+            "name": "maxPriceCents",
+            "in": "query",
+            "schema": { "type": "integer", "minimum": 100 }
+          },
+          { "$ref": "#/components/parameters/PageParam" },
+          { "$ref": "#/components/parameters/LimitParam" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated list of artists",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ArtistListResponse" }
+              }
+            }
+          },
+          "422": { "$ref": "#/components/responses/ValidationError" }
+        }
+      },
+      "post": {
+        "tags": ["Artists"],
+        "operationId": "createArtistProfile",
+        "summary": "Create artist profile and showcase for the authenticated user",
+        "description": "Requires role `ARTIST` or `BOTH`. Owner `user_id` is strictly derived from `req.user.id`.",
+        "security": [{ "cookieAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateArtistProfileRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Artist profile and linked MongoDB showcase created",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ArtistDetail" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "409": { "$ref": "#/components/responses/ConflictError" },
+          "422": { "$ref": "#/components/responses/ValidationError" }
+        }
+      }
+    },
+    "/api/artists/{id}": {
+      "get": {
+        "tags": ["Artists"],
+        "operationId": "getArtistById",
+        "summary": "Get an artist's profile, showcase, and active tiers",
+        "security": [],
+        "parameters": [{ "$ref": "#/components/parameters/ResourceIdParam" }],
+        "responses": {
+          "200": {
+            "description": "Artist profile with linked MongoDB showcase and active commission tiers",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ArtistDetail" }
+              }
+            }
+          },
+          "404": { "$ref": "#/components/responses/NotFoundError" },
+          "422": { "$ref": "#/components/responses/ValidationError" }
+        }
+      },
+      "patch": {
+        "tags": ["Artists"],
+        "operationId": "updateArtistProfile",
+        "summary": "Update the authenticated artist's own profile and showcase",
+        "description": "Strictly enforces row-level ownership (`id === req.user.id`). Rejects MongoDB `$` operator keys.",
+        "security": [{ "cookieAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/ResourceIdParam" }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UpdateArtistProfileRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Artist profile and showcase updated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ArtistDetail" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" },
+          "422": { "$ref": "#/components/responses/ValidationError" }
+        }
+      }
+    },
+    "/api/tiers": {
+      "get": {
+        "tags": ["Tiers"],
+        "operationId": "listTiers",
+        "summary": "Search active commission tiers across artists",
+        "security": [],
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Full-text search across tier title, medium_summary, and description",
+            "schema": { "type": "string", "maxLength": 200 }
+          },
+          {
+            "name": "artistId",
+            "in": "query",
+            "schema": { "type": "string", "format": "uuid" }
+          },
+          {
+            "name": "minPriceCents",
+            "in": "query",
+            "schema": { "type": "integer", "minimum": 100 }
+          },
+          {
+            "name": "maxPriceCents",
+            "in": "query",
+            "schema": { "type": "integer", "minimum": 100 }
+          },
+          { "$ref": "#/components/parameters/PageParam" },
+          { "$ref": "#/components/parameters/LimitParam" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated list of active commission tiers",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/TierListResponse" }
+              }
+            }
+          },
+          "422": { "$ref": "#/components/responses/ValidationError" }
+        }
+      },
+      "post": {
+        "tags": ["Tiers"],
+        "operationId": "createTier",
+        "summary": "Create a new commission tier for the authenticated artist",
+        "description": "Requires role `ARTIST` or `BOTH` and an existing `artist_profiles` row. `artist_id` is derived strictly from `req.user.id` and never accepted from the request body.",
+        "security": [{ "cookieAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateTierRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Commission tier created",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CommissionTier" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "409": { "$ref": "#/components/responses/ConflictError" },
+          "422": { "$ref": "#/components/responses/ValidationError" }
+        }
+      }
+    },
+    "/api/tiers/{id}": {
+      "patch": {
+        "tags": ["Tiers"],
+        "operationId": "updateTier",
+        "summary": "Update or deactivate an artist's own commission tier",
+        "description": "Strictly enforces row-level ownership (`commission_tiers.artist_id = req.user.id`). Changes apply only to future orders; existing orders retain snapshotted terms.",
+        "security": [{ "cookieAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/ResourceIdParam" }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UpdateTierRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Commission tier updated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CommissionTier" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" },
+          "422": { "$ref": "#/components/responses/ValidationError" }
+        }
+      }
+    },
+    "/api/artists/{id}/tiers": {
+      "get": {
+        "tags": ["Tiers"],
+        "operationId": "listArtistTiers",
+        "summary": "List commission tiers offered by a specific artist",
+        "description": "Returns active tiers publicly. Setting `includeInactive=true` requires authentication as the owning artist (`id === req.user.id`).",
+        "security": [],
+        "parameters": [
+          { "$ref": "#/components/parameters/ResourceIdParam" },
+          {
+            "name": "includeInactive",
+            "in": "query",
+            "description": "Include inactive tiers (owning artist only)",
+            "schema": { "type": "boolean", "default": false }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Commission tiers for the artist",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ArtistTiersResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" },
+          "422": { "$ref": "#/components/responses/ValidationError" }
+        }
+      }
+    },
+    "/api/orders": {
+      "get": {
+        "tags": ["Orders"],
+        "operationId": "listOrders",
+        "summary": "List commission orders belonging to the authenticated user",
+        "description": "Row-level scoped strictly to orders where `client_id = req.user.id` or `artist_id = req.user.id`.",
+        "security": [{ "cookieAuth": [] }],
+        "parameters": [
+          {
+            "name": "role",
+            "in": "query",
+            "description": "Filter by user's participation role in the order",
+            "schema": { "type": "string", "enum": ["client", "artist", "all"], "default": "all" }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "schema": { "$ref": "#/components/schemas/OrderStatus" }
+          },
+          { "$ref": "#/components/parameters/PageParam" },
+          { "$ref": "#/components/parameters/LimitParam" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated list of the user's commission orders",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OrderListResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "422": { "$ref": "#/components/responses/ValidationError" }
+        }
+      },
+      "post": {
+        "tags": ["Orders"],
+        "operationId": "createOrder",
+        "summary": "Create a new commission order",
+        "description": "Creates an order in `PENDING_DEPOSIT` inside a database transaction. `client_id` is derived strictly from `req.user.id`; `artist_id`, pricing split (`agreed_price_cents`, `deposit_amount_cents`, `final_amount_cents`), turnaround, update interval, and max revisions are snapshotted server-side from the selected active tier.",
+        "security": [{ "cookieAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateOrderRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Commission order created in PENDING_DEPOSIT state",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CommissionOrder" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" },
+          "409": { "$ref": "#/components/responses/ConflictError" },
+          "422": { "$ref": "#/components/responses/ValidationError" }
+        }
+      }
+    },
+    "/api/orders/{id}": {
+      "get": {
+        "tags": ["Orders"],
+        "operationId": "getOrderById",
+        "summary": "Get full details of a commission order",
+        "description": "Strictly enforces BOLA authorization: requester must be the order's `client_id`, `artist_id`, or `ADMIN`. Any attached deliverable redacts `finalAssetKey` to `null` while `finalPaid` is `false` (unless requester is the artist).",
+        "security": [{ "cookieAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/ResourceIdParam" }],
+        "responses": {
+          "200": {
+            "description": "Order details",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CommissionOrderDetail" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" },
+          "422": { "$ref": "#/components/responses/ValidationError" }
+        }
+      },
+      "patch": {
+        "tags": ["Orders"],
+        "operationId": "transitionOrder",
+        "summary": "Perform a role-authorized order state transition",
+        "description": "Executes transactional state transitions such as client sketch approval (`SKETCH_REVIEW` -> `IN_PROGRESS`) or pre-completion cancellation (`CANCELLED`). Strictly enforces BOLA ownership and valid state machine transitions.",
+        "security": [{ "cookieAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/ResourceIdParam" }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/OrderTransitionRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Order transitioned successfully",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CommissionOrder" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" },
+          "409": { "$ref": "#/components/responses/ConflictError" },
+          "422": { "$ref": "#/components/responses/ValidationError" }
+        }
+      }
+    },
+    "/api/orders/{id}/pay-deposit": {
+      "post": {
+        "tags": ["Orders"],
+        "operationId": "payOrderDeposit",
+        "summary": "Pay the initial deposit for a commission order",
+        "description": "Restricted strictly to the order's client (`client_id = req.user.id`). Runs inside a PostgreSQL transaction: locks the order row (`FOR UPDATE`), verifies `status = 'PENDING_DEPOSIT'` and `deposit_paid = false`, marks `deposit_paid = true`, transitions status to `SKETCH_REVIEW`, and initializes `next_update_due_at` and `target_completion_at`.",
+        "security": [{ "cookieAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/ResourceIdParam" }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/PaymentRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Deposit recorded and order moved to SKETCH_REVIEW",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CommissionOrder" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" },
+          "409": { "$ref": "#/components/responses/ConflictError" },
+          "422": { "$ref": "#/components/responses/ValidationError" }
+        }
+      }
+    },
+    "/api/orders/{id}/updates": {
+      "get": {
+        "tags": ["Updates"],
+        "operationId": "listOrderUpdates",
+        "summary": "List all WIP, sketch, bonus, and revision updates for an order",
+        "description": "Row-level authorized to the order's client, artist, or `ADMIN`.",
+        "security": [{ "cookieAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/ResourceIdParam" },
+          {
+            "name": "updateType",
+            "in": "query",
+            "schema": { "$ref": "#/components/schemas/OrderUpdateType" }
+          },
+          { "$ref": "#/components/parameters/PageParam" },
+          { "$ref": "#/components/parameters/LimitParam" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ordered timeline of updates for the commission order",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OrderUpdateListResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" },
+          "422": { "$ref": "#/components/responses/ValidationError" }
+        }
+      },
+      "post": {
+        "tags": ["Updates"],
+        "operationId": "createOrderUpdate",
+        "summary": "Post a sketch, WIP progress, bonus WIP, or revision note to an order",
+        "description": "Supports unlimited artist WIP/sketch/bonus updates (`SKETCH`, `WIP_PROGRESS`, `BONUS_WIP`) and client revision requests (`REVISION_NOTE`, subject to `revisions_used < max_revisions_allowed`). `author_id` is derived strictly from `req.user.id`. Artist progress updates advance `next_update_due_at` inside a transaction.",
+        "security": [{ "cookieAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/ResourceIdParam" }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateOrderUpdateRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Order update created",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OrderUpdate" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" },
+          "409": { "$ref": "#/components/responses/ConflictError" },
+          "422": { "$ref": "#/components/responses/ValidationError" }
+        }
+      }
+    },
+    "/api/orders/{id}/pay-final": {
+      "post": {
+        "tags": ["Deliverables"],
+        "operationId": "payOrderFinal",
+        "summary": "Pay the remaining final balance and unlock the final deliverable",
+        "description": "Restricted strictly to the order's client (`client_id = req.user.id`). Runs inside a PostgreSQL transaction: verifies `status = 'AWAITING_FINAL_PAYMENT'`, `deposit_paid = true`, `final_paid = false`, and that a deliverable exists; sets `final_paid = true`, transitions status to `COMPLETED`, records deliverable `released_at`, and increments `artist_profiles.completed_orders_count`.",
+        "security": [{ "cookieAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/ResourceIdParam" }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/PaymentRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Final payment recorded, order completed, and final deliverable unlocked",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FinalPaymentResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" },
+          "409": { "$ref": "#/components/responses/ConflictError" },
+          "422": { "$ref": "#/components/responses/ValidationError" }
+        }
+      }
+    },
+    "/api/orders/{id}/deliverable": {
+      "get": {
+        "tags": ["Deliverables"],
+        "operationId": "getOrderDeliverable",
+        "summary": "Retrieve deliverable preview and gated final asset key",
+        "description": "Row-level authorized to the order's client, artist, or `ADMIN`. For clients, `finalAssetKey` is strictly gated (`null`, `unlocked: false`) until `final_paid = true`. Passing `requireUnlocked=true` before final payment returns `403 Forbidden`.",
+        "security": [{ "cookieAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/ResourceIdParam" },
+          {
+            "name": "requireUnlocked",
+            "in": "query",
+            "description": "When true, returns 403 if the final asset has not yet been unlocked by final payment",
+            "schema": { "type": "boolean", "default": false }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deliverable metadata (with finalAssetKey gated on final_paid)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OrderDeliverable" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" },
+          "422": { "$ref": "#/components/responses/ValidationError" }
+        }
+      },
+      "post": {
+        "tags": ["Deliverables"],
+        "operationId": "submitOrderDeliverable",
+        "summary": "Upload watermarked preview and gated final asset key for an order",
+        "description": "Restricted strictly to the order's artist (`artist_id = req.user.id`). Runs inside a PostgreSQL transaction: verifies `status = 'IN_PROGRESS'` and `sketch_approved = true`, stores `watermark_preview_url` and `final_asset_key`, and transitions the order to `AWAITING_FINAL_PAYMENT`.",
+        "security": [{ "cookieAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/ResourceIdParam" }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateDeliverableRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Deliverable registered and order moved to AWAITING_FINAL_PAYMENT",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OrderDeliverable" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" },
+          "409": { "$ref": "#/components/responses/ConflictError" },
+          "422": { "$ref": "#/components/responses/ValidationError" }
+        }
+      }
+    },
+    "/api/orders/{id}/dispute": {
+      "get": {
+        "tags": ["Disputes"],
+        "operationId": "getOrderDisputes",
+        "summary": "List disputes associated with a commission order",
+        "description": "Row-level authorized to the order's client, artist, or `ADMIN`.",
+        "security": [{ "cookieAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/ResourceIdParam" }],
+        "responses": {
+          "200": {
+            "description": "Disputes recorded for the order",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OrderDisputeListResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" },
+          "422": { "$ref": "#/components/responses/ValidationError" }
+        }
+      },
+      "post": {
+        "tags": ["Disputes"],
+        "operationId": "openOrderDispute",
+        "summary": "Open a dispute on a commission order",
+        "description": "Row-level authorized strictly to the order's client or artist (`opened_by_user_id` derived from `req.user.id`). Runs inside a PostgreSQL transaction: verifies no active dispute exists and order is in a disputable state, inserts the dispute (`OPEN`), and transitions `commission_orders.status` to `DISPUTED`.",
+        "security": [{ "cookieAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/ResourceIdParam" }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateDisputeRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Dispute opened and order marked DISPUTED",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Dispute" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" },
+          "409": { "$ref": "#/components/responses/ConflictError" },
+          "422": { "$ref": "#/components/responses/ValidationError" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "cookieAuth": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "crabink_session",
+        "description": "Signed/verified session cookie issued with `HttpOnly; Secure; SameSite=Strict`."
+      }
+    },
+    "parameters": {
+      "ResourceIdParam": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "UUID identifier of the target resource",
+        "schema": { "type": "string", "format": "uuid" }
+      },
+      "PageParam": {
+        "name": "page",
+        "in": "query",
+        "schema": { "type": "integer", "minimum": 1, "default": 1 }
+      },
+      "LimitParam": {
+        "name": "limit",
+        "in": "query",
+        "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+      }
+    },
+    "responses": {
+      "UnauthorizedError": {
+        "description": "Authentication required or credentials/session invalid",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ErrorResponse" },
+            "example": {
+              "error": {
+                "code": "UNAUTHORIZED",
+                "message": "Authentication is required to access this resource."
+              }
+            }
+          }
+        }
+      },
+      "ForbiddenError": {
+        "description": "Authenticated user lacks permission or row-level ownership for this resource or action",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ErrorResponse" },
+            "example": {
+              "error": {
+                "code": "FORBIDDEN",
+                "message": "You do not have permission to access or modify this resource."
+              }
+            }
+          }
+        }
+      },
+      "NotFoundError": {
+        "description": "Requested resource does not exist",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ErrorResponse" },
+            "example": {
+              "error": {
+                "code": "NOT_FOUND",
+                "message": "The requested resource was not found."
+              }
+            }
+          }
+        }
+      },
+      "ConflictError": {
+        "description": "State conflict, uniqueness violation, or invalid workflow transition",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ErrorResponse" },
+            "example": {
+              "error": {
+                "code": "CONFLICT",
+                "message": "The requested action conflicts with the current state of the resource."
+              }
+            }
+          }
+        }
+      },
+      "ValidationError": {
+        "description": "Request parameters or body failed schema, domain, or security validation",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ErrorResponse" },
+            "example": {
+              "error": {
+                "code": "VALIDATION_ERROR",
+                "message": "One or more fields failed validation.",
+                "details": [
+                  { "field": "basePriceCents", "issue": "Must be an integer >= 100" }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "UserRole": {
+        "type": "string",
+        "enum": ["CLIENT", "ARTIST", "BOTH", "ADMIN"]
+      },
+      "PublicRegistrationRole": {
+        "type": "string",
+        "enum": ["CLIENT", "ARTIST", "BOTH"]
+      },
+      "OrderStatus": {
+        "type": "string",
+        "enum": [
+          "PENDING_DEPOSIT",
+          "SKETCH_REVIEW",
+          "IN_PROGRESS",
+          "AWAITING_FINAL_PAYMENT",
+          "COMPLETED",
+          "DISPUTED",
+          "CANCELLED"
+        ]
+      },
+      "OrderUpdateType": {
+        "type": "string",
+        "enum": ["SKETCH", "WIP_PROGRESS", "BONUS_WIP", "REVISION_NOTE"]
+      },
+      "DisputeReasonCode": {
+        "type": "string",
+        "enum": [
+          "MISSED_UPDATE_DEADLINE",
+          "MISSED_COMPLETION_DEADLINE",
+          "QUALITY_MISMATCH",
+          "UNRESPONSIVE_PARTY",
+          "SCOPE_CREEP",
+          "UNAUTHORIZED_USE",
+          "PAYMENT_ISSUE",
+          "OTHER"
+        ]
+      },
+      "DisputeResolutionStatus": {
+        "type": "string",
+        "enum": [
+          "OPEN",
+          "UNDER_REVIEW",
+          "RESOLVED_REFUND",
+          "RESOLVED_PARTIAL_REFUND",
+          "RESOLVED_RELEASE_TO_ARTIST",
+          "DISMISSED"
+        ]
+      },
+      "ErrorDetail": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["field", "issue"],
+        "properties": {
+          "field": { "type": "string" },
+          "issue": { "type": "string" }
+        }
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["error"],
+        "properties": {
+          "error": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["code", "message"],
+            "properties": {
+              "code": { "type": "string" },
+              "message": { "type": "string" },
+              "details": {
+                "type": "array",
+                "items": { "$ref": "#/components/schemas/ErrorDetail" }
+              },
+              "requestId": { "type": "string" }
+            }
+          }
+        }
+      },
+      "Pagination": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["page", "limit", "totalItems", "totalPages"],
+        "properties": {
+          "page": { "type": "integer", "minimum": 1 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+          "totalItems": { "type": "integer", "minimum": 0 },
+          "totalPages": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "User": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "email", "username", "displayName", "role", "isActive", "createdAt", "updatedAt"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "email": { "type": "string", "format": "email" },
+          "username": { "type": "string", "minLength": 3, "maxLength": 50 },
+          "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+          "role": { "$ref": "#/components/schemas/UserRole" },
+          "isActive": { "type": "boolean" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "RegisterRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["email", "username", "displayName", "password"],
+        "properties": {
+          "email": { "type": "string", "format": "email", "maxLength": 255 },
+          "username": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 50,
+            "pattern": "^[a-zA-Z0-9_.-]+$"
+          },
+          "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+          "password": { "type": "string", "format": "password", "minLength": 12, "maxLength": 128 },
+          "role": {
+            "$ref": "#/components/schemas/PublicRegistrationRole",
+            "default": "CLIENT"
+          }
+        }
+      },
+      "LoginRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["email", "password"],
+        "properties": {
+          "email": { "type": "string", "format": "email" },
+          "password": { "type": "string", "format": "password", "minLength": 1, "maxLength": 128 }
+        }
+      },
+      "AuthResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["user"],
+        "properties": {
+          "user": { "$ref": "#/components/schemas/User" }
+        }
+      },
+      "PortfolioSample": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "imageUrl", "medium"],
+        "properties": {
+          "_id": { "type": "string" },
+          "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+          "description": { "type": "string", "maxLength": 1000 },
+          "imageUrl": { "type": "string", "format": "uri" },
+          "thumbnailUrl": { "type": "string", "format": "uri", "nullable": true },
+          "medium": { "type": "string", "minLength": 1, "maxLength": 60 },
+          "tags": {
+            "type": "array",
+            "maxItems": 15,
+            "items": { "type": "string", "maxLength": 40 }
+          },
+          "createdYear": { "type": "integer", "minimum": 1970, "maximum": 2100 },
+          "dimensions": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "width": { "type": "number", "minimum": 1 },
+              "height": { "type": "number", "minimum": 1 },
+              "unit": { "type": "string", "enum": ["px", "in", "cm"] }
+            }
+          },
+          "isFeatured": { "type": "boolean", "default": false },
+          "isNsfw": { "type": "boolean", "default": false },
+          "displayOrder": { "type": "integer", "minimum": 0, "maximum": 1000 }
+        }
+      },
+      "StyleNotes": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "summary": { "type": "string", "maxLength": 2000 },
+          "willDraw": {
+            "type": "array",
+            "maxItems": 30,
+            "items": { "type": "string", "maxLength": 80 }
+          },
+          "wontDraw": {
+            "type": "array",
+            "maxItems": 30,
+            "items": { "type": "string", "maxLength": 80 }
+          },
+          "workflowHighlights": { "type": "string", "maxLength": 1500 },
+          "toolsUsed": {
+            "type": "array",
+            "maxItems": 20,
+            "items": { "type": "string", "maxLength": 60 }
+          }
+        }
+      },
+      "CustomIntakeField": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["fieldKey", "label", "fieldType"],
+        "properties": {
+          "fieldKey": {
+            "type": "string",
+            "pattern": "^[a-zA-Z][a-zA-Z0-9_]{1,49}$"
+          },
+          "label": { "type": "string", "minLength": 1, "maxLength": 120 },
+          "fieldType": {
+            "type": "string",
+            "enum": ["TEXT", "TEXTAREA", "SELECT", "MULTISELECT", "NUMBER", "BOOLEAN", "URL"]
+          },
+          "required": { "type": "boolean", "default": false },
+          "placeholder": { "type": "string", "maxLength": 200 },
+          "helpText": { "type": "string", "maxLength": 300 },
+          "options": {
+            "type": "array",
+            "maxItems": 30,
+            "items": { "type": "string", "maxLength": 100 }
+          },
+          "maxLength": { "type": "integer", "minimum": 1, "maximum": 5000 }
+        }
+      },
+      "SocialLink": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["platform", "url"],
+        "properties": {
+          "platform": { "type": "string", "maxLength": 40 },
+          "url": { "type": "string", "format": "uri" }
+        }
+      },
+      "ArtistShowcase": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["postgresUserId", "mediums", "tags", "styleNotes", "portfolioSamples", "customIntakeFields"],
+        "properties": {
+          "_id": { "type": "string", "pattern": "^[0-9a-fA-F]{24}$" },
+          "postgresUserId": { "type": "string", "format": "uuid" },
+          "mediums": {
+            "type": "array",
+            "maxItems": 20,
+            "items": { "type": "string", "maxLength": 60 }
+          },
+          "tags": {
+            "type": "array",
+            "maxItems": 30,
+            "items": { "type": "string", "maxLength": 40 }
+          },
+          "styleNotes": { "$ref": "#/components/schemas/StyleNotes" },
+          "portfolioSamples": {
+            "type": "array",
+            "maxItems": 50,
+            "items": { "$ref": "#/components/schemas/PortfolioSample" }
+          },
+          "customIntakeFields": {
+            "type": "array",
+            "maxItems": 25,
+            "items": { "$ref": "#/components/schemas/CustomIntakeField" }
+          },
+          "socialLinks": {
+            "type": "array",
+            "maxItems": 10,
+            "items": { "$ref": "#/components/schemas/SocialLink" }
+          },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "ArtistShowcaseInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "mediums": {
+            "type": "array",
+            "maxItems": 20,
+            "items": { "type": "string", "maxLength": 60 }
+          },
+          "tags": {
+            "type": "array",
+            "maxItems": 30,
+            "items": { "type": "string", "maxLength": 40 }
+          },
+          "styleNotes": { "$ref": "#/components/schemas/StyleNotes" },
+          "portfolioSamples": {
+            "type": "array",
+            "maxItems": 50,
+            "items": { "$ref": "#/components/schemas/PortfolioSample" }
+          },
+          "customIntakeFields": {
+            "type": "array",
+            "maxItems": 25,
+            "items": { "$ref": "#/components/schemas/CustomIntakeField" }
+          },
+          "socialLinks": {
+            "type": "array",
+            "maxItems": 10,
+            "items": { "$ref": "#/components/schemas/SocialLink" }
+          }
+        }
+      },
+      "ArtistSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "userId",
+          "username",
+          "displayName",
+          "bio",
+          "acceptingCommissions",
+          "defaultUpdateDays",
+          "gracePeriodDays",
+          "completedOrdersCount"
+        ],
+        "properties": {
+          "userId": { "type": "string", "format": "uuid" },
+          "username": { "type": "string" },
+          "displayName": { "type": "string" },
+          "bio": { "type": "string" },
+          "acceptingCommissions": { "type": "boolean" },
+          "defaultUpdateDays": { "type": "integer", "minimum": 1, "maximum": 90 },
+          "gracePeriodDays": { "type": "integer", "minimum": 0, "maximum": 30 },
+          "completedOrdersCount": { "type": "integer", "minimum": 0 },
+          "portfolioDocId": { "type": "string", "nullable": true },
+          "mediums": { "type": "array", "items": { "type": "string" } },
+          "tags": { "type": "array", "items": { "type": "string" } },
+          "startingPriceCents": { "type": "integer", "nullable": true }
+        }
+      },
+      "ArtistDetail": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "userId",
+          "username",
+          "displayName",
+          "bio",
+          "acceptingCommissions",
+          "defaultUpdateDays",
+          "gracePeriodDays",
+          "completedOrdersCount",
+          "portfolioDocId",
+          "tiers",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "userId": { "type": "string", "format": "uuid" },
+          "username": { "type": "string" },
+          "displayName": { "type": "string" },
+          "bio": { "type": "string" },
+          "acceptingCommissions": { "type": "boolean" },
+          "defaultUpdateDays": { "type": "integer", "minimum": 1, "maximum": 90 },
+          "gracePeriodDays": { "type": "integer", "minimum": 0, "maximum": 30 },
+          "completedOrdersCount": { "type": "integer", "minimum": 0 },
+          "portfolioDocId": { "type": "string", "nullable": true },
+          "showcase": {
+            "allOf": [{ "$ref": "#/components/schemas/ArtistShowcase" }],
+            "nullable": true
+          },
+          "tiers": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/CommissionTier" }
+          },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "ArtistListResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items", "pagination"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ArtistSummary" }
+          },
+          "pagination": { "$ref": "#/components/schemas/Pagination" }
+        }
+      },
+      "CreateArtistProfileRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "bio": { "type": "string", "maxLength": 4000, "default": "" },
+          "acceptingCommissions": { "type": "boolean", "default": true },
+          "defaultUpdateDays": { "type": "integer", "minimum": 1, "maximum": 90, "default": 7 },
+          "gracePeriodDays": { "type": "integer", "minimum": 0, "maximum": 30, "default": 3 },
+          "showcase": { "$ref": "#/components/schemas/ArtistShowcaseInput" }
+        }
+      },
+      "UpdateArtistProfileRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "bio": { "type": "string", "maxLength": 4000 },
+          "acceptingCommissions": { "type": "boolean" },
+          "defaultUpdateDays": { "type": "integer", "minimum": 1, "maximum": 90 },
+          "gracePeriodDays": { "type": "integer", "minimum": 0, "maximum": 30 },
+          "showcase": { "$ref": "#/components/schemas/ArtistShowcaseInput" }
+        }
+      },
+      "CommissionTier": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "artistId",
+          "title",
+          "description",
+          "mediumSummary",
+          "basePriceCents",
+          "estimatedTurnaroundDays",
+          "updateIntervalDays",
+          "maxRevisions",
+          "isActive",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "artistId": { "type": "string", "format": "uuid" },
+          "title": { "type": "string", "minLength": 2, "maxLength": 120 },
+          "description": { "type": "string", "minLength": 1, "maxLength": 4000 },
+          "mediumSummary": { "type": "string", "minLength": 2, "maxLength": 255 },
+          "basePriceCents": { "type": "integer", "minimum": 100, "maximum": 100000000 },
+          "estimatedTurnaroundDays": { "type": "integer", "minimum": 1, "maximum": 365 },
+          "updateIntervalDays": { "type": "integer", "minimum": 1, "maximum": 90 },
+          "maxRevisions": { "type": "integer", "minimum": 0, "maximum": 20 },
+          "isActive": { "type": "boolean" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "CreateTierRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "title",
+          "description",
+          "mediumSummary",
+          "basePriceCents",
+          "estimatedTurnaroundDays",
+          "updateIntervalDays"
+        ],
+        "properties": {
+          "title": { "type": "string", "minLength": 2, "maxLength": 120 },
+          "description": { "type": "string", "minLength": 1, "maxLength": 4000 },
+          "mediumSummary": { "type": "string", "minLength": 2, "maxLength": 255 },
+          "basePriceCents": { "type": "integer", "minimum": 100, "maximum": 100000000 },
+          "estimatedTurnaroundDays": { "type": "integer", "minimum": 1, "maximum": 365 },
+          "updateIntervalDays": { "type": "integer", "minimum": 1, "maximum": 90 },
+          "maxRevisions": { "type": "integer", "minimum": 0, "maximum": 20, "default": 2 },
+          "isActive": { "type": "boolean", "default": true }
+        }
+      },
+      "UpdateTierRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "title": { "type": "string", "minLength": 2, "maxLength": 120 },
+          "description": { "type": "string", "minLength": 1, "maxLength": 4000 },
+          "mediumSummary": { "type": "string", "minLength": 2, "maxLength": 255 },
+          "basePriceCents": { "type": "integer", "minimum": 100, "maximum": 100000000 },
+          "estimatedTurnaroundDays": { "type": "integer", "minimum": 1, "maximum": 365 },
+          "updateIntervalDays": { "type": "integer", "minimum": 1, "maximum": 90 },
+          "maxRevisions": { "type": "integer", "minimum": 0, "maximum": 20 },
+          "isActive": { "type": "boolean" }
+        }
+      },
+      "TierListResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items", "pagination"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/CommissionTier" }
+          },
+          "pagination": { "$ref": "#/components/schemas/Pagination" }
+        }
+      },
+      "ArtistTiersResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["artistId", "items"],
+        "properties": {
+          "artistId": { "type": "string", "format": "uuid" },
+          "items": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/CommissionTier" }
+          }
+        }
+      },
+      "CommissionOrder": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "clientId",
+          "artistId",
+          "tierId",
+          "briefSummary",
+          "agreedPriceCents",
+          "depositAmountCents",
+          "finalAmountCents",
+          "estimatedTurnaroundDays",
+          "updateIntervalDays",
+          "maxRevisionsAllowed",
+          "status",
+          "depositPaid",
+          "finalPaid",
+          "sketchApproved",
+          "revisionsUsed",
+          "nextUpdateDueAt",
+          "targetCompletionAt",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "clientId": { "type": "string", "format": "uuid" },
+          "artistId": { "type": "string", "format": "uuid" },
+          "tierId": { "type": "string", "format": "uuid" },
+          "briefSummary": { "type": "string", "minLength": 10, "maxLength": 5000 },
+          "agreedPriceCents": { "type": "integer", "minimum": 100 },
+          "depositAmountCents": { "type": "integer", "minimum": 1 },
+          "finalAmountCents": { "type": "integer", "minimum": 1 },
+          "estimatedTurnaroundDays": { "type": "integer", "minimum": 1, "maximum": 365 },
+          "updateIntervalDays": { "type": "integer", "minimum": 1, "maximum": 90 },
+          "maxRevisionsAllowed": { "type": "integer", "minimum": 0, "maximum": 20 },
+          "status": { "$ref": "#/components/schemas/OrderStatus" },
+          "depositPaid": { "type": "boolean" },
+          "depositPaidAt": { "type": "string", "format": "date-time", "nullable": true },
+          "finalPaid": { "type": "boolean" },
+          "finalPaidAt": { "type": "string", "format": "date-time", "nullable": true },
+          "sketchApproved": { "type": "boolean" },
+          "sketchApprovedAt": { "type": "string", "format": "date-time", "nullable": true },
+          "revisionsUsed": { "type": "integer", "minimum": 0 },
+          "nextUpdateDueAt": { "type": "string", "format": "date-time", "nullable": true },
+          "targetCompletionAt": { "type": "string", "format": "date-time", "nullable": true },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "CommissionOrderDetail": {
+        "allOf": [
+          { "$ref": "#/components/schemas/CommissionOrder" },
+          {
+            "type": "object",
+            "properties": {
+              "deliverable": {
+                "allOf": [{ "$ref": "#/components/schemas/OrderDeliverable" }],
+                "nullable": true
+              },
+              "updatesCount": { "type": "integer", "minimum": 0 },
+              "hasActiveDispute": { "type": "boolean" }
+            }
+          }
+        ]
+      },
+      "CreateOrderRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["tierId", "briefSummary"],
+        "properties": {
+          "tierId": { "type": "string", "format": "uuid" },
+          "briefSummary": { "type": "string", "minLength": 10, "maxLength": 5000 }
+        }
+      },
+      "OrderTransitionRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action"],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["APPROVE_SKETCH", "CANCEL"]
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 1000
+          }
+        }
+      },
+      "PaymentRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["paymentReference"],
+        "properties": {
+          "paymentReference": {
+            "type": "string",
+            "minLength": 4,
+            "maxLength": 128,
+            "description": "External payment processor intent/transaction reference"
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 128
+          }
+        }
+      },
+      "OrderListResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items", "pagination"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/CommissionOrder" }
+          },
+          "pagination": { "$ref": "#/components/schemas/Pagination" }
+        }
+      },
+      "OrderUpdate": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "orderId", "authorId", "updateType", "notes", "previewAssetUrl", "createdAt"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "orderId": { "type": "string", "format": "uuid" },
+          "authorId": { "type": "string", "format": "uuid" },
+          "updateType": { "$ref": "#/components/schemas/OrderUpdateType" },
+          "notes": { "type": "string", "minLength": 1, "maxLength": 5000 },
+          "previewAssetUrl": { "type": "string", "format": "uri", "nullable": true },
+          "createdAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "CreateOrderUpdateRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["updateType", "notes"],
+        "properties": {
+          "updateType": { "$ref": "#/components/schemas/OrderUpdateType" },
+          "notes": { "type": "string", "minLength": 1, "maxLength": 5000 },
+          "previewAssetUrl": { "type": "string", "format": "uri", "nullable": true }
+        }
+      },
+      "OrderUpdateListResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["orderId", "items", "pagination"],
+        "properties": {
+          "orderId": { "type": "string", "format": "uuid" },
+          "items": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OrderUpdate" }
+          },
+          "pagination": { "$ref": "#/components/schemas/Pagination" }
+        }
+      },
+      "OrderDeliverable": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "orderId",
+          "uploadedByArtistId",
+          "watermarkPreviewUrl",
+          "unlocked",
+          "finalAssetKey",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "orderId": { "type": "string", "format": "uuid" },
+          "uploadedByArtistId": { "type": "string", "format": "uuid" },
+          "watermarkPreviewUrl": { "type": "string", "format": "uri" },
+          "unlocked": {
+            "type": "boolean",
+            "description": "True only when commission_orders.final_paid is true"
+          },
+          "finalAssetKey": {
+            "type": "string",
+            "nullable": true,
+            "description": "Null for clients until final_paid is true"
+          },
+          "finalFileSha256": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{64}$",
+            "nullable": true
+          },
+          "releasedAt": { "type": "string", "format": "date-time", "nullable": true },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "CreateDeliverableRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["watermarkPreviewUrl", "finalAssetKey"],
+        "properties": {
+          "watermarkPreviewUrl": { "type": "string", "format": "uri" },
+          "finalAssetKey": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 512,
+            "description": "Private object storage key for the unwatermarked deliverable (must not contain '..')"
+          },
+          "finalFileSha256": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{64}$",
+            "nullable": true
+          }
+        }
+      },
+      "FinalPaymentResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["order", "deliverable"],
+        "properties": {
+          "order": { "$ref": "#/components/schemas/CommissionOrder" },
+          "deliverable": { "$ref": "#/components/schemas/OrderDeliverable" }
+        }
+      },
+      "Dispute": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "orderId",
+          "openedByUserId",
+          "reasonCode",
+          "details",
+          "resolutionStatus",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "orderId": { "type": "string", "format": "uuid" },
+          "openedByUserId": { "type": "string", "format": "uuid" },
+          "reasonCode": { "$ref": "#/components/schemas/DisputeReasonCode" },
+          "details": { "type": "string", "minLength": 10, "maxLength": 5000 },
+          "resolutionStatus": { "$ref": "#/components/schemas/DisputeResolutionStatus" },
+          "resolutionNotes": { "type": "string", "nullable": true },
+          "resolvedByAdminId": { "type": "string", "format": "uuid", "nullable": true },
+          "resolvedAt": { "type": "string", "format": "date-time", "nullable": true },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "CreateDisputeRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["reasonCode", "details"],
+        "properties": {
+          "reasonCode": { "$ref": "#/components/schemas/DisputeReasonCode" },
+          "details": { "type": "string", "minLength": 10, "maxLength": 5000 }
+        }
+      },
+      "OrderDisputeListResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["orderId", "items"],
+        "properties": {
+          "orderId": { "type": "string", "format": "uuid" },
+          "items": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/Dispute" }
+          }
+        }
+      }
+    }
+  }
+}

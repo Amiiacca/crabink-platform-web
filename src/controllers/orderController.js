@@ -52,7 +52,7 @@ export async function createOrder(req, res) {
 }
 
 export async function getOrderById(req, res) {
-  const detail = await orderService.getOrderById(req.order.id, req.orderRole);
+  const detail = await orderService.getOrderById(req.order.id, req.user);
   return res.status(200).json(detail);
 }
 

@@ -22,8 +22,7 @@ export async function getOrderDeliverable(req, res) {
 
   const deliverable = await deliverableService.getOrderDeliverable(
     req.order.id,
-    req.order,
-    req.orderRole,
+    req.user,
     { requireUnlocked },
   );
   return res.status(200).json(deliverable);

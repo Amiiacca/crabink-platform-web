@@ -27,22 +27,24 @@ const router = Router();
 const requireEitherParticipant = requireOrderParticipant({ as: ['client', 'artist'] });
 const requireClientParticipant = requireOrderParticipant({ as: ['client'] });
 const requireArtistParticipant = requireOrderParticipant({ as: ['artist'] });
+// Read-only: order client, artist, or ADMIN (docs/openapi.json). GET routes only.
+const requireOrderReader = requireOrderParticipant({ as: ['client', 'artist'], allowAdmin: true });
 
 router.get('/', requireAuth, orderController.listOrders);
 router.post('/', requireAuth, orderController.createOrder);
 
-router.get('/:id', requireAuth, requireEitherParticipant, orderController.getOrderById);
+router.get('/:id', requireAuth, requireOrderReader, orderController.getOrderById);
 router.patch('/:id', requireAuth, requireEitherParticipant, orderController.transitionOrder);
 router.post('/:id/pay-deposit', requireAuth, requireClientParticipant, orderController.payOrderDeposit);
 
-router.get('/:id/updates', requireAuth, requireEitherParticipant, updateController.listOrderUpdates);
+router.get('/:id/updates', requireAuth, requireOrderReader, updateController.listOrderUpdates);
 router.post('/:id/updates', requireAuth, requireEitherParticipant, updateController.createOrderUpdate);
 
 router.post('/:id/pay-final', requireAuth, requireClientParticipant, deliverableController.payOrderFinal);
-router.get('/:id/deliverable', requireAuth, requireEitherParticipant, deliverableController.getOrderDeliverable);
+router.get('/:id/deliverable', requireAuth, requireOrderReader, deliverableController.getOrderDeliverable);
 router.post('/:id/deliverable', requireAuth, requireArtistParticipant, deliverableController.submitOrderDeliverable);
 
-router.get('/:id/dispute', requireAuth, requireEitherParticipant, disputeController.getOrderDisputes);
+router.get('/:id/dispute', requireAuth, requireOrderReader, disputeController.getOrderDisputes);
 router.post('/:id/dispute', requireAuth, requireEitherParticipant, disputeController.openOrderDispute);
 
 export default router;

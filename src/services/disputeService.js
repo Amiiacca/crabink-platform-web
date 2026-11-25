@@ -7,7 +7,7 @@
  */
 
 import { query, withTransaction } from '../config/postgres.js';
-import { loadOrderForParticipant } from '../middleware/bola.js';
+import { authorizeOrderRead, loadOrderForParticipant } from '../middleware/bola.js';
 import { conflict } from '../middleware/errorHandler.js';
 import { serializeDispute } from './serializers.js';
 
@@ -15,9 +15,14 @@ const NON_DISPUTABLE_STATUSES = new Set(['PENDING_DEPOSIT', 'CANCELLED']);
 
 /**
  * GET /api/orders/{id}/dispute
- * @param {string} orderId  already authorized by requireOrderParticipant
+ * Defense in depth: re-authorizes the viewer (order client / artist, or ADMIN)
+ * against the order row before reading, independent of the route guard.
+ *
+ * @param {string} orderId
+ * @param {{ id: string, role: string }} viewer  req.user
  */
-export async function getOrderDisputes(orderId) {
+export async function getOrderDisputes(orderId, viewer) {
+  await authorizeOrderRead({ query }, orderId, viewer);
   const { rows } = await query(
     `SELECT id, order_id, opened_by_user_id, reason_code, details,
             resolution_status, resolution_notes, resolved_by_admin_id,

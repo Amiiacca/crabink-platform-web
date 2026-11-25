@@ -22,7 +22,7 @@ export async function listOrderUpdates(req, res) {
   const { page, limit } = parsePaginationQuery(qObj, errors);
   throwIfErrors(errors);
 
-  const result = await updateService.listOrderUpdates(req.order.id, {
+  const result = await updateService.listOrderUpdates(req.order.id, req.user, {
     updateType: qObj.updateType,
     page,
     limit,

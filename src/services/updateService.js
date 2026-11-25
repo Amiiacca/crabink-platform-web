@@ -8,7 +8,7 @@
  */
 
 import { query, withTransaction } from '../config/postgres.js';
-import { loadOrderForParticipant } from '../middleware/bola.js';
+import { authorizeOrderRead, loadOrderForParticipant } from '../middleware/bola.js';
 import { conflict, forbidden } from '../middleware/errorHandler.js';
 import { buildPagination, serializeOrderUpdate } from './serializers.js';
 
@@ -32,9 +32,14 @@ SELECT (SELECT COUNT(*)::int FROM matches) AS total_items,
 
 /**
  * GET /api/orders/{id}/updates
- * @param {string} orderId  already authorized by requireOrderParticipant
+ * Defense in depth: re-authorizes the viewer (order client / artist, or ADMIN)
+ * against the order row before reading, independent of the route guard.
+ *
+ * @param {string} orderId
+ * @param {{ id: string, role: string }} viewer  req.user
  */
-export async function listOrderUpdates(orderId, { updateType, page = 1, limit = 20 }) {
+export async function listOrderUpdates(orderId, viewer, { updateType, page = 1, limit = 20 } = {}) {
+  await authorizeOrderRead({ query }, orderId, viewer);
   const { rows } = await query(LIST_UPDATES_SQL, [
     orderId,
     updateType ?? null,

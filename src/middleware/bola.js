@@ -97,6 +97,41 @@ export async function loadOrderForParticipant(db, orderId, userId, options = {})
 }
 
 /**
+ * Read-only authorization for order-scoped GET endpoints. Per docs/openapi.json
+ * these are open to the order's client, its artist, or an `ADMIN`.
+ *
+ * Participation is decided by matching `client_id` / `artist_id` against the
+ * authenticated user's id; only a non-participant whose role (reloaded from the
+ * database on every request by requireAuth) is exactly `ADMIN` gets 'admin'.
+ * Everyone else — including CLIENT / ARTIST / BOTH non-participants — gets 403.
+ *
+ * Never use this for mutations: admins have no write access to orders.
+ *
+ * @param {{ query: Function }} db
+ * @param {string} orderId
+ * @param {{ id: string, role: string }} user  req.user
+ * @returns {Promise<{ order: object, viewerRole: 'client'|'artist'|'admin' }>}
+ */
+export async function authorizeOrderRead(db, orderId, user) {
+  if (!user?.id) throw unauthorized();
+  if (typeof orderId !== 'string' || !UUID_REGEX.test(orderId)) {
+    throw validationError([{ field: 'id', issue: 'Must be a valid UUID' }]);
+  }
+
+  const { rows } = await db.query(ORDER_ACCESS_SQL, [orderId.toLowerCase()]);
+  const order = rows[0];
+  if (!order) throw notFound();
+
+  let viewerRole = null;
+  if (order.client_id === user.id) viewerRole = 'client';
+  else if (order.artist_id === user.id) viewerRole = 'artist';
+  else if (user.role === 'ADMIN') viewerRole = 'admin';
+
+  if (!viewerRole) throw forbidden();
+  return { order, viewerRole };
+}
+
+/**
  * Guard for /api/orders/{id}/** routes.
  * Sets req.order (minimal row) and req.orderRole ('client' | 'artist').
  *
@@ -104,13 +139,24 @@ export async function loadOrderForParticipant(db, orderId, userId, options = {})
  *   router.post('/api/orders/:id/deliverable', requireAuth, requireOrderParticipant({ as: ['artist'] }), handler)
  *   router.post('/api/orders/:id/pay-deposit', requireAuth, requireOrderParticipant({ as: ['client'] }), handler)
  *
- * @param {{ param?: string, as?: ('client'|'artist')[] }} [options]
+ * `allowAdmin: true` (read-only GET routes ONLY) also admits a non-participant
+ * whose role is `ADMIN`, setting req.orderRole = 'admin'. Mutation routes must
+ * leave it off so admins keep getting 403 there.
+ *
+ * @param {{ param?: string, as?: ('client'|'artist')[], allowAdmin?: boolean }} [options]
  */
 export function requireOrderParticipant(options = {}) {
-  const { param = 'id', as = ['client', 'artist'] } = options;
+  const { param = 'id', as = ['client', 'artist'], allowAdmin = false } = options;
   return async (req, _res, next) => {
     const userId = requireUser(req);
     const orderId = readUuidParam(req, param);
+    if (allowAdmin) {
+      const { order, viewerRole } = await authorizeOrderRead({ query }, orderId, req.user);
+      if (viewerRole !== 'admin' && !as.includes(viewerRole)) throw forbidden();
+      req.order = order;
+      req.orderRole = viewerRole;
+      return next();
+    }
     const { order, participantRole } = await loadOrderForParticipant({ query }, orderId, userId, { as });
     req.order = order;
     req.orderRole = participantRole;

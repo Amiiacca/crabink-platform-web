@@ -3,7 +3,8 @@
  *
  * Constitution Rules 2 & 3:
  *   - Routes run `requireAuth` + `requireOrderParticipant` before these are
- *     called; every state change additionally re-verifies participation inside
+ *     called. Reads re-authorize in the service (`authorizeOrderRead`: client,
+ *     artist, or ADMIN); every state change re-verifies participation inside
  *     its transaction with a `FOR UPDATE` row lock (`loadOrderForParticipant`).
  *   - Every SQL statement is a static string with bound parameters — optional
  *     filters use `($n IS NULL OR ...)`; no SQL text is ever assembled.
@@ -18,13 +19,13 @@
  */
 
 import { query, withTransaction } from '../config/postgres.js';
-import { loadOrderForParticipant } from '../middleware/bola.js';
+import { authorizeOrderRead, loadOrderForParticipant } from '../middleware/bola.js';
 import { conflict, forbidden, notFound } from '../middleware/errorHandler.js';
 import { buildPagination, serializeDeliverable, serializeOrder } from './serializers.js';
 
 const CLIENT_ROLES = new Set(['CLIENT', 'BOTH']);
 const CANCELLABLE_STATUSES = new Set(['PENDING_DEPOSIT', 'SKETCH_REVIEW', 'IN_PROGRESS']);
-const VIEWER_ROLES = new Set(['client', 'artist']);
+const VIEWER_ROLES = new Set(['client', 'artist', 'admin']);
 
 // ---------------------------------------------------------------------------
 // GET /api/orders
@@ -141,16 +142,20 @@ export async function createOrder(clientId, { tierId, briefSummary }) {
 // ---------------------------------------------------------------------------
 
 /**
- * @param {string} orderId  already authorized by requireOrderParticipant
- * @param {'client'|'artist'} viewerRole  req.orderRole from that middleware
+ * @param {string} orderId
+ * @param {{ id: string, role: string }} viewer  req.user
  *
- * Clients read the deliverable through `v_client_order_deliverables`, which
- * NULLs `final_asset_key` / `final_file_sha256` in the database until
- * `final_paid = TRUE`; the serializer gates them again.
+ * Defense in depth: authorization is re-derived here from the order row
+ * (client_id / artist_id, or role ADMIN) instead of trusting the route guard.
+ *
+ * Only the artist reads the raw deliverable. Clients AND admins read it through
+ * `v_client_order_deliverables`, which NULLs `final_asset_key` /
+ * `final_file_sha256` in the database until `final_paid = TRUE`; the
+ * serializer gates them again.
  */
-export async function getOrderById(orderId, viewerRole) {
-  // Fail closed if called without a middleware-established participant role.
-  if (!VIEWER_ROLES.has(viewerRole)) throw forbidden();
+export async function getOrderById(orderId, viewer) {
+  const { viewerRole } = await authorizeOrderRead({ query }, orderId, viewer);
+  if (!VIEWER_ROLES.has(viewerRole)) throw forbidden(); // fail closed
 
   const deliverableQuery = viewerRole === 'artist'
     ? query(

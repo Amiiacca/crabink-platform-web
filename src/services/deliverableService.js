@@ -12,19 +12,25 @@
  */
 
 import { query, withTransaction } from '../config/postgres.js';
-import { loadOrderForParticipant } from '../middleware/bola.js';
+import { authorizeOrderRead, loadOrderForParticipant } from '../middleware/bola.js';
 import { conflict, forbidden, notFound } from '../middleware/errorHandler.js';
 import { serializeDeliverable, serializeOrder } from './serializers.js';
 
 /**
  * GET /api/orders/{id}/deliverable
  *
- * @param {string} orderId  already authorized by requireOrderParticipant
- * @param {object} _order   req.order (unused: payment state is re-read from the DB)
- * @param {'client'|'artist'} viewerRole  req.orderRole
+ * Defense in depth: the viewer's role is re-derived here from the order row
+ * (client_id / artist_id, or ADMIN), never taken from the caller. Only the
+ * artist reads the raw row; clients and admins read the redacting view, so a
+ * locked final asset never leaves the database for them.
+ *
+ * @param {string} orderId
+ * @param {{ id: string, role: string }} viewer  req.user
  * @param {{ requireUnlocked?: boolean }} [options]
  */
-export async function getOrderDeliverable(orderId, _order, viewerRole, { requireUnlocked = false } = {}) {
+export async function getOrderDeliverable(orderId, viewer, { requireUnlocked = false } = {}) {
+  const { viewerRole } = await authorizeOrderRead({ query }, orderId, viewer);
+
   let result;
   if (viewerRole === 'artist') {
     result = await query(
@@ -36,7 +42,7 @@ export async function getOrderDeliverable(orderId, _order, viewerRole, { require
         WHERE d.order_id = $1`,
       [orderId],
     );
-  } else if (viewerRole === 'client') {
+  } else if (viewerRole === 'client' || viewerRole === 'admin') {
     result = await query(
       `SELECT id, order_id, uploaded_by_artist_id, watermark_preview_url,
               final_asset_key, final_file_sha256, released_at, created_at, updated_at,
@@ -46,7 +52,7 @@ export async function getOrderDeliverable(orderId, _order, viewerRole, { require
       [orderId],
     );
   } else {
-    throw forbidden(); // fail closed without a middleware-established role
+    throw forbidden(); // fail closed on any unexpected role
   }
 
   const row = result.rows[0];

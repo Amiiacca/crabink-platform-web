@@ -13,7 +13,7 @@ import {
 } from './validators.js';
 
 export async function getOrderDisputes(req, res) {
-  const result = await disputeService.getOrderDisputes(req.order.id);
+  const result = await disputeService.getOrderDisputes(req.order.id, req.user);
   return res.status(200).json(result);
 }
 

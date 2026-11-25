@@ -27,6 +27,16 @@ import { forbidden, notFound, unauthorized, validationError } from './errorHandl
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PARTICIPANT_ROLES = new Set(['client', 'artist']);
 
+const ORDER_ACCESS_SQL = `
+  SELECT id, client_id, artist_id, tier_id, status, deposit_paid, final_paid, sketch_approved
+    FROM commission_orders
+   WHERE id = $1`;
+const ORDER_ACCESS_FOR_UPDATE_SQL = `
+  SELECT id, client_id, artist_id, tier_id, status, deposit_paid, final_paid, sketch_approved
+    FROM commission_orders
+   WHERE id = $1
+     FOR UPDATE`;
+
 /**
  * Acting-user / ownership fields that must only ever be derived server-side.
  * Both snake_case (DB) and camelCase (API) spellings are covered.
@@ -74,13 +84,7 @@ export async function loadOrderForParticipant(db, orderId, userId, options = {})
     if (!PARTICIPANT_ROLES.has(role)) throw new TypeError(`Unknown participant role: ${role}`);
   }
 
-  // Lock clause is a constant, never user-derived.
-  const text = `SELECT id, client_id, artist_id, tier_id, status,
-                       deposit_paid, final_paid, sketch_approved
-                  FROM commission_orders
-                 WHERE id = $1
-                 ${forUpdate ? 'FOR UPDATE' : ''}`;
-  const { rows } = await db.query(text, [orderId]);
+  const { rows } = await db.query(forUpdate ? ORDER_ACCESS_FOR_UPDATE_SQL : ORDER_ACCESS_SQL, [orderId]);
   const order = rows[0];
   if (!order) throw notFound();
 

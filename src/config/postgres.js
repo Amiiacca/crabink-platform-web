@@ -14,7 +14,15 @@ import pg from 'pg';
 
 const { Pool } = pg;
 
-const ISOLATION_LEVELS = new Set(['READ COMMITTED', 'REPEATABLE READ', 'SERIALIZABLE']);
+// Fixed BEGIN statements keyed by isolation level / access mode (no SQL assembly).
+const BEGIN_STATEMENTS = new Map([
+  ['READ COMMITTED|rw', 'BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE'],
+  ['READ COMMITTED|ro', 'BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY'],
+  ['REPEATABLE READ|rw', 'BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE'],
+  ['REPEATABLE READ|ro', 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY'],
+  ['SERIALIZABLE|rw', 'BEGIN ISOLATION LEVEL SERIALIZABLE READ WRITE'],
+  ['SERIALIZABLE|ro', 'BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY'],
+]);
 // 40001 serialization_failure, 40P01 deadlock_detected — safe to retry whole tx
 const RETRYABLE_TX_CODES = new Set(['40001', '40P01']);
 
@@ -138,11 +146,10 @@ export async function withTransaction(work, options = {}) {
   if (typeof work !== 'function') {
     throw new TypeError('withTransaction requires a callback');
   }
-  // Allowlisted — these become SQL keywords, so they are never taken from input.
-  if (!ISOLATION_LEVELS.has(isolationLevel)) {
+  const beginSql = BEGIN_STATEMENTS.get(`${isolationLevel}|${readOnly ? 'ro' : 'rw'}`);
+  if (!beginSql) {
     throw new TypeError(`Unsupported isolation level: ${isolationLevel}`);
   }
-  const beginSql = `BEGIN ISOLATION LEVEL ${isolationLevel} ${readOnly ? 'READ ONLY' : 'READ WRITE'}`;
 
   for (let attempt = 0; ; attempt += 1) {
     const client = await getPool().connect();

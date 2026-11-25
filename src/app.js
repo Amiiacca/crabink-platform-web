@@ -2,8 +2,8 @@
  * CrabInk API application bootstrap.
  *
  * Constitution Rule 5: explicit CORS allowlist (never `*`, never reflected),
- * helmet security headers, Origin enforcement on state-changing requests.
- * No business routes are mounted yet.
+ * helmet security headers, Origin enforcement on state-changing requests,
+ * rate limiting, then the contract routes, then 404 + centralized errors.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -22,6 +22,7 @@ import { closeMongo, connectMongo, pingMongo, rejectMongoOperators } from './con
 import { assertAuthConfig } from './middleware/auth.js';
 import { forbidActorFields } from './middleware/bola.js';
 import { errorHandler, forbidden, notFoundHandler } from './middleware/errorHandler.js';
+import apiRouter from './routes/index.js';
 
 dotenv.config({ quiet: true });
 
@@ -187,11 +188,13 @@ export function createApp({ allowedOrigins = parseAllowedOrigins() } = {}) {
   app.use(express.json({ limit: '100kb', strict: true, type: 'application/json' }));
   app.use(cookieParser());
 
-  // Input guards (run before any future router)
+  // Input guards — run before every router
   app.use(rejectMongoOperators);
   app.use(forbidActorFields);
 
-  // Business routes are intentionally not mounted yet.
+  // Contract routes (docs/openapi.json). Every request reaching here has
+  // already passed helmet, CORS, the Origin check, rate limits, and the guards.
+  app.use('/api', apiRouter);
 
   app.use(notFoundHandler);
   app.use(errorHandler);

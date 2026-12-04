@@ -88,7 +88,7 @@ export async function createTier(req, res) {
   checkInteger(body, 'basePriceCents', { required: true, min: 100, max: 100000000 }, errors);
   checkInteger(body, 'estimatedTurnaroundDays', { required: true, min: 1, max: 365 }, errors);
   checkInteger(body, 'updateIntervalDays', { required: true, min: 1, max: 90 }, errors);
-  checkInteger(body, 'maxRevisions', { min: 0, max: 20 }, errors);
+  checkInteger(body, 'maxRevisions', { min: 1, max: 20 }, errors);
   checkBoolean(body, 'isActive', {}, errors);
   throwIfErrors(errors);
 
@@ -120,7 +120,7 @@ export async function updateTier(req, res) {
   checkInteger(body, 'basePriceCents', { min: 100, max: 100000000 }, errors);
   checkInteger(body, 'estimatedTurnaroundDays', { min: 1, max: 365 }, errors);
   checkInteger(body, 'updateIntervalDays', { min: 1, max: 90 }, errors);
-  checkInteger(body, 'maxRevisions', { min: 0, max: 20 }, errors);
+  checkInteger(body, 'maxRevisions', { min: 1, max: 20 }, errors);
   checkBoolean(body, 'isActive', {}, errors);
   throwIfErrors(errors);
 

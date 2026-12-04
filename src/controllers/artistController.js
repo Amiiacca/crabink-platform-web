@@ -53,11 +53,12 @@ export async function createArtistProfile(req, res) {
 
   checkAllowedKeys(
     body,
-    ['bio', 'acceptingCommissions', 'defaultUpdateDays', 'gracePeriodDays', 'showcase'],
+    ['bio', 'acceptingCommissions', 'defaultUpdateDays', 'gracePeriodDays', 'showcase', 'sellerOnly'],
     errors,
   );
   checkString(body, 'bio', { maxLength: 4000 }, errors);
   checkBoolean(body, 'acceptingCommissions', {}, errors);
+  checkBoolean(body, 'sellerOnly', {}, errors);
   checkInteger(body, 'defaultUpdateDays', { min: 1, max: 90 }, errors);
   checkInteger(body, 'gracePeriodDays', { min: 0, max: 30 }, errors);
   if (body.showcase !== undefined) {
@@ -75,19 +76,27 @@ export async function getArtistById(req, res) {
   return res.status(200).json(artist);
 }
 
+/** Auto-close limit: null turns it off, otherwise an integer 1..100. */
+function checkCommissionCap(body, errors) {
+  if (body.commissionCap === null) return;
+  checkInteger(body, 'commissionCap', { min: 1, max: 100 }, errors);
+}
+
 export async function updateArtistProfile(req, res) {
   const body = assertPlainObject(req.body);
   const errors = [];
 
   checkAllowedKeys(
     body,
-    ['bio', 'acceptingCommissions', 'defaultUpdateDays', 'gracePeriodDays', 'showcase'],
+    ['bio', 'acceptingCommissions', 'defaultUpdateDays', 'gracePeriodDays', 'showcase', 'sellerOnly', 'commissionCap'],
     errors,
   );
   checkString(body, 'bio', { maxLength: 4000 }, errors);
   checkBoolean(body, 'acceptingCommissions', {}, errors);
+  checkBoolean(body, 'sellerOnly', {}, errors);
   checkInteger(body, 'defaultUpdateDays', { min: 1, max: 90 }, errors);
   checkInteger(body, 'gracePeriodDays', { min: 0, max: 30 }, errors);
+  checkCommissionCap(body, errors);
   if (body.showcase !== undefined) {
     validateShowcaseInput(body.showcase, errors);
   }

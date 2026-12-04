@@ -12,7 +12,10 @@ import {
   checkAllowedKeys,
   checkString,
   parsePaginationQuery,
+  parseQueryBoolean,
+  paymentFromBody,
   throwIfErrors,
+  validatePaymentRequest,
 } from './validators.js';
 
 const ORDER_ROLE_FILTERS = new Set(['client', 'artist', 'all']);
@@ -23,12 +26,14 @@ export async function listOrders(req, res) {
 
   checkString(qObj, 'role', { enumSet: ORDER_ROLE_FILTERS }, errors);
   checkString(qObj, 'status', { enumSet: ORDER_STATUSES }, errors);
+  const archived = parseQueryBoolean(qObj.archived, 'archived', errors) ?? false;
   const { page, limit } = parsePaginationQuery(qObj, errors);
   throwIfErrors(errors);
 
   const result = await orderService.listOrders(req.user.id, {
     role: qObj.role ?? 'all',
     status: qObj.status,
+    archived,
     page,
     limit,
   });
@@ -71,13 +76,24 @@ export async function transitionOrder(req, res) {
 
 export async function payOrderDeposit(req, res) {
   const body = assertPlainObject(req.body);
-  const errors = [];
+  validatePaymentRequest(body);
 
-  checkAllowedKeys(body, ['paymentReference', 'idempotencyKey'], errors);
-  checkString(body, 'paymentReference', { required: true, minLength: 4, maxLength: 128, trim: true }, errors);
-  checkString(body, 'idempotencyKey', { minLength: 8, maxLength: 128, trim: true }, errors);
-  throwIfErrors(errors);
-
-  const updated = await orderService.payOrderDeposit(req.order.id, req.user.id, body);
+  const updated = await orderService.payOrderDeposit(req.order.id, req.user.id, paymentFromBody(body));
   return res.status(200).json(updated);
+}
+
+/** PUT /api/orders/{id}/archive — for the caller only. */
+export async function archiveOrder(req, res) {
+  return res.status(200).json(await orderService.setOrderArchived(req.order.id, req.user.id, true));
+}
+
+/** DELETE /api/orders/{id}/archive — for the caller only. */
+export async function unarchiveOrder(req, res) {
+  return res.status(200).json(await orderService.setOrderArchived(req.order.id, req.user.id, false));
+}
+
+/** DELETE /api/orders/{id} — permanent, for the caller only. */
+export async function deleteOrder(req, res) {
+  await orderService.deleteOrderForUser(req.order.id, req.user.id);
+  return res.status(204).end();
 }

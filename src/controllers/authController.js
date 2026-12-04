@@ -54,3 +54,46 @@ export async function logout(_req, res) {
 export async function me(req, res) {
   return res.status(200).json({ user: serializeUser(req.user) });
 }
+
+/**
+ * PATCH /api/auth/me: only the display name can change, and only on the
+ * caller's own row (req.user.id). username and email are read-only, so they are
+ * rejected as unknown fields.
+ */
+/** bcrypt only reads 72 bytes, so the contract caps new passwords there (UTF-8). */
+export const MAX_PASSWORD_BYTES = 72;
+
+/**
+ * PATCH /api/auth/password: always the caller's own row (req.user.id). 204 on
+ * success, with the session cookie left as it is.
+ */
+export async function changePassword(req, res) {
+  const body = assertPlainObject(req.body);
+  const errors = [];
+
+  checkAllowedKeys(body, ['currentPassword', 'newPassword'], errors);
+  checkString(body, 'currentPassword', { required: true, minLength: 1, maxLength: 128 }, errors);
+  checkString(body, 'newPassword', { required: true, minLength: 12 }, errors);
+  if (typeof body.newPassword === 'string' && Buffer.byteLength(body.newPassword, 'utf8') > MAX_PASSWORD_BYTES) {
+    errors.push({ field: 'newPassword', issue: `Must be at most ${MAX_PASSWORD_BYTES} bytes (UTF-8)` });
+  }
+  throwIfErrors(errors);
+
+  await authService.changePassword(req.user.id, {
+    currentPassword: body.currentPassword,
+    newPassword: body.newPassword,
+  });
+  return res.status(204).send();
+}
+
+export async function updateMe(req, res) {
+  const body = assertPlainObject(req.body);
+  const errors = [];
+
+  checkAllowedKeys(body, ['displayName'], errors);
+  checkString(body, 'displayName', { required: true, minLength: 1, maxLength: 100, trim: true }, errors);
+  throwIfErrors(errors);
+
+  const user = await authService.updateDisplayName(req.user.id, body.displayName.trim());
+  return res.status(200).json({ user });
+}

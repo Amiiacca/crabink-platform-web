@@ -18,6 +18,12 @@ const { Schema } = mongoose;
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HTTP_URL_REGEX = /^https?:\/\/[^\s/$.?#].[^\s]*$/i;
+// Uploaded portfolio images (docs/openapi.json PortfolioSample.imageUrl); the request
+// validator also checks that the decoded bytes match the declared type.
+const DATA_IMAGE_REGEX = /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/;
+const MAX_IMAGE_SRC_LENGTH = 300000;
+const isImageSrc = (v) => typeof v === 'string' && v.length <= MAX_IMAGE_SRC_LENGTH
+  && (HTTP_URL_REGEX.test(v) || DATA_IMAGE_REGEX.test(v));
 const SAFE_FIELD_KEY_REGEX = /^[a-zA-Z][a-zA-Z0-9_]{1,49}$/;
 
 /**
@@ -113,16 +119,16 @@ const portfolioSampleSchema = new Schema(
       required: [true, 'Sample imageUrl is required'],
       trim: true,
       validate: {
-        validator: (v) => HTTP_URL_REGEX.test(v),
-        message: 'Sample imageUrl must be a valid http(s) URL',
+        validator: isImageSrc,
+        message: 'Sample imageUrl must be an http(s) URL or a PNG, JPEG, WebP or GIF data:image URL',
       },
     },
     thumbnailUrl: {
       type: String,
       trim: true,
       validate: {
-        validator: (v) => !v || HTTP_URL_REGEX.test(v),
-        message: 'Sample thumbnailUrl must be a valid http(s) URL',
+        validator: (v) => !v || isImageSrc(v),
+        message: 'Sample thumbnailUrl must be an http(s) URL or a PNG, JPEG, WebP or GIF data:image URL',
       },
     },
     medium: {

@@ -27,12 +27,18 @@ import { forbidden, notFound, unauthorized, validationError } from './errorHandl
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PARTICIPANT_ROLES = new Set(['client', 'artist']);
 
+// deleted_for_user: the caller ($2) deleted this order from their account
+// (order_user_states). For them it no longer exists: every route answers 404.
 const ORDER_ACCESS_SQL = `
-  SELECT id, client_id, artist_id, tier_id, status, deposit_paid, final_paid, sketch_approved
+  SELECT id, client_id, artist_id, tier_id, status, deposit_paid, final_paid, sketch_approved,
+         EXISTS (SELECT 1 FROM order_user_states s
+                  WHERE s.order_id = commission_orders.id AND s.user_id = $2 AND s.state = 'DELETED') AS deleted_for_user
     FROM commission_orders
    WHERE id = $1`;
 const ORDER_ACCESS_FOR_UPDATE_SQL = `
-  SELECT id, client_id, artist_id, tier_id, status, deposit_paid, final_paid, sketch_approved
+  SELECT id, client_id, artist_id, tier_id, status, deposit_paid, final_paid, sketch_approved,
+         EXISTS (SELECT 1 FROM order_user_states s
+                  WHERE s.order_id = commission_orders.id AND s.user_id = $2 AND s.state = 'DELETED') AS deleted_for_user
     FROM commission_orders
    WHERE id = $1
      FOR UPDATE`;
@@ -84,13 +90,14 @@ export async function loadOrderForParticipant(db, orderId, userId, options = {})
     if (!PARTICIPANT_ROLES.has(role)) throw new TypeError(`Unknown participant role: ${role}`);
   }
 
-  const { rows } = await db.query(forUpdate ? ORDER_ACCESS_FOR_UPDATE_SQL : ORDER_ACCESS_SQL, [orderId]);
+  const { rows } = await db.query(forUpdate ? ORDER_ACCESS_FOR_UPDATE_SQL : ORDER_ACCESS_SQL, [orderId, userId]);
   const order = rows[0];
   if (!order) throw notFound();
 
   let participantRole = null;
   if (order.client_id === userId) participantRole = 'client';
   else if (order.artist_id === userId) participantRole = 'artist';
+  if (participantRole && order.deleted_for_user) throw notFound();
 
   if (!participantRole || !as.includes(participantRole)) throw forbidden();
   return { order, participantRole };
@@ -118,7 +125,7 @@ export async function authorizeOrderRead(db, orderId, user) {
     throw validationError([{ field: 'id', issue: 'Must be a valid UUID' }]);
   }
 
-  const { rows } = await db.query(ORDER_ACCESS_SQL, [orderId.toLowerCase()]);
+  const { rows } = await db.query(ORDER_ACCESS_SQL, [orderId.toLowerCase(), user.id]);
   const order = rows[0];
   if (!order) throw notFound();
 
@@ -126,6 +133,7 @@ export async function authorizeOrderRead(db, orderId, user) {
   if (order.client_id === user.id) viewerRole = 'client';
   else if (order.artist_id === user.id) viewerRole = 'artist';
   else if (user.role === 'ADMIN') viewerRole = 'admin';
+  if ((viewerRole === 'client' || viewerRole === 'artist') && order.deleted_for_user) throw notFound();
 
   if (!viewerRole) throw forbidden();
   return { order, viewerRole };
@@ -215,4 +223,26 @@ export function forbidActorFields(req, _res, next) {
     }
   }
   next();
+}
+
+/**
+ * Loads a saved payment method only if it belongs to `userId`. Ownership is
+ * part of the WHERE clause, so another user's method is indistinguishable from
+ * a missing one (404) and never leaves the database. FOR SHARE keeps the method
+ * from being deleted while the caller's payment transaction uses it.
+ */
+export async function loadOwnedPaymentMethod(db, methodId, userId) {
+  if (!userId) throw unauthorized();
+  if (typeof methodId !== 'string' || !UUID_REGEX.test(methodId)) {
+    throw validationError([{ field: 'savedPaymentMethodId', issue: 'Must be a valid UUID' }]);
+  }
+  const { rows } = await db.query(
+    `SELECT id, user_id, card_type, brand, last4, exp_month, exp_year, cardholder_name, payment_ref, created_at
+       FROM saved_payment_methods
+      WHERE id = $1 AND user_id = $2
+        FOR SHARE`,
+    [methodId.toLowerCase(), userId],
+  );
+  if (rows.length === 0) throw notFound('Saved payment method not found.');
+  return rows[0];
 }

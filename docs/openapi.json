@@ -3,7 +3,7 @@
   "info": {
     "title": "CrabInk API",
     "version": "1.0.0",
-    "description": "Contract-first API specification for the CrabInk artist commission marketplace.\n\nArchitectural & Security Invariants:\n- PostgreSQL 3NF is the authoritative source of truth for users, artist profiles, commission tiers, orders, payment flags, updates, deliverables, and disputes.\n- MongoDB (`ArtistShowcase`) stores flexible creator portfolio samples, mediums, tags, style notes, and custom intake fields only; never authoritative order or payment state.\n- Authentication uses `HttpOnly; Secure; SameSite=Strict` session cookies (`crabink_session`).\n- Every user-owned or order-scoped endpoint enforces authentication and row-level authorization (BOLA prevention); acting user IDs (`client_id`, `artist_id`, `author_id`, `opened_by_user_id`) are always derived from `req.user.id`, never from request payloads.\n- Deliverable `finalAssetKey` is gated until `commission_orders.final_paid = true`."
+    "description": "Contract-first API specification for the CrabInk artist commission marketplace.\n\nArchitectural & Security Invariants:\n- PostgreSQL 3NF is the authoritative source of truth for users, artist profiles, commission tiers, orders, payment flags, updates, deliverables, and disputes.\n- MongoDB (`ArtistShowcase`) stores flexible creator portfolio samples, mediums, tags, style notes, and custom intake fields only; never authoritative order or payment state.\n- Authentication uses `HttpOnly; Secure; SameSite=Strict` session cookies (`crabink_session`).\n- Every user-owned or order-scoped endpoint enforces authentication and row-level authorization (BOLA prevention); acting user IDs (`client_id`, `artist_id`, `author_id`, `opened_by_user_id`) are always derived from `req.user.id`, never from request payloads.\n- Deliverable `finalAssetKey` is gated until `commission_orders.final_paid = true`.\n\nEdge guards (every operation): state-changing requests from an `Origin` outside the allowlist get `403`; request bodies over the size limit get `413`; `$`-prefixed keys in the body, query or path, and malformed JSON, get `422`. These checks run before the session is read, so they can answer before `401`."
   },
   "servers": [
     {
@@ -18,7 +18,18 @@
     { "name": "Orders", "description": "Commission booking, row-level order access, and deposit payments" },
     { "name": "Updates", "description": "Unlimited sketch, WIP progress, bonus WIP, and revision updates" },
     { "name": "Deliverables", "description": "Watermarked previews, final balance payment, and gated final assets" },
-    { "name": "Disputes", "description": "Order dispute creation and inspection" }
+    {
+      "name": "Disputes",
+      "description": "Order dispute creation, inspection, and admin resolution"
+    },
+    {
+      "name": "PaymentMethods",
+      "description": "Saved payment-method metadata owned by the signed-in user (never full card numbers or CVV)"
+    },
+    {
+      "name": "Wallet",
+      "description": "In-app account funds (\"My Funds\"): balance, activity ledger and demo top-ups. Integer cents (USD); no real money moves."
+    }
   ],
   "paths": {
     "/api/auth/register": {
@@ -26,7 +37,7 @@
         "tags": ["Auth"],
         "operationId": "registerUser",
         "summary": "Register a new CrabInk account",
-        "description": "Creates a user with a bcrypt-hashed password (cost >= 12) and sets an `HttpOnly; Secure; SameSite=Strict` session cookie. Public registration cannot assign the `ADMIN` role.",
+        "description": "Creates a user with a bcrypt-hashed password (cost >= 12) and sets an `HttpOnly; Secure; SameSite=Strict` session cookie. New accounts always start as `CLIENT`: `role` may be omitted or `CLIENT`; `ARTIST`, `BOTH` and `ADMIN` are rejected with `422`. Selling is unlocked through artist onboarding (`POST /api/artists`).",
         "security": [],
         "requestBody": {
           "required": true,
@@ -51,8 +62,12 @@
               }
             }
           },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
           "409": { "$ref": "#/components/responses/ConflictError" },
-          "422": { "$ref": "#/components/responses/ValidationError" }
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
         }
       }
     },
@@ -88,7 +103,10 @@
           },
           "401": { "$ref": "#/components/responses/UnauthorizedError" },
           "403": { "$ref": "#/components/responses/ForbiddenError" },
-          "422": { "$ref": "#/components/responses/ValidationError" }
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
         }
       }
     },
@@ -108,7 +126,12 @@
               }
             }
           },
-          "401": { "$ref": "#/components/responses/UnauthorizedError" }
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
         }
       }
     },
@@ -127,7 +150,69 @@
               }
             }
           },
-          "401": { "$ref": "#/components/responses/UnauthorizedError" }
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      },
+      "patch": {
+        "tags": ["Auth"],
+        "operationId": "updateCurrentUser",
+        "summary": "Update the signed-in user's display name",
+        "description": "Row-level scoped to the caller: the user row is always `req.user.id`; no id is accepted from the path or body. Only `displayName` can change. The new name shows wherever the account appears (artist pages, order parties).",
+        "security": [{ "cookieAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UpdateCurrentUserRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The updated account",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AuthResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      }
+    },
+    "/api/auth/password": {
+      "patch": {
+        "tags": ["Auth"],
+        "operationId": "changePassword",
+        "summary": "Change the signed-in user's password",
+        "description": "Row-level scoped to the caller: always updates `req.user.id`; no id is accepted from the path or body. `currentPassword` is checked against the stored bcrypt hash; a wrong one gives `401` with `error.code = \"INVALID_CURRENT_PASSWORD\"` (the session stays valid). The new password is hashed with bcrypt (cost >= 12) and saved with a parameterized `UPDATE`. The session cookie is left as it is, so the user stays signed in. Failed attempts count toward the same strict throttle as sign-in (`429`).",
+        "security": [{ "cookieAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ChangePasswordRequest" }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Password changed. No body; the session cookie is unchanged."
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
         }
       }
     },
@@ -160,7 +245,8 @@
           {
             "name": "acceptingCommissions",
             "in": "query",
-            "schema": { "type": "boolean" }
+            "schema": { "type": "boolean" },
+            "description": "Filters on effective availability (`openForCommissions`): `true` lists artists who can take a new order right now, `false` those who cannot (switched off, or at their auto-close limit)."
           },
           {
             "name": "minPriceCents",
@@ -184,14 +270,16 @@
               }
             }
           },
-          "422": { "$ref": "#/components/responses/ValidationError" }
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
         }
       },
       "post": {
         "tags": ["Artists"],
         "operationId": "createArtistProfile",
         "summary": "Create artist profile and showcase for the authenticated user",
-        "description": "Requires role `ARTIST` or `BOTH`. Owner `user_id` is strictly derived from `req.user.id`.",
+        "description": "Artist onboarding. Allowed for active `CLIENT`, `ARTIST` and `BOTH` accounts (`ADMIN` → `403`; an existing profile → `409`). Owner `user_id` is strictly derived from `req.user.id`. Inside the same PostgreSQL transaction that creates the profile, the caller's role becomes `BOTH` (default: can sell and buy) or `ARTIST` when `sellerOnly` is `true` (seller-only: cannot place client orders). `sellerOnly: true` is refused with `409` (`details[].field = \"sellerOnly\"`, nothing changes) while the caller still has open purchases as a client: orders awaiting a deposit (`PENDING_DEPOSIT`: cancel them first), orders whose deposit is paid but that are not completed (`SKETCH_REVIEW`, `IN_PROGRESS`, `AWAITING_FINAL_PAYMENT`: finish and pay them in full first), or an active dispute (`DISPUTED`, or a dispute still `OPEN` or `UNDER_REVIEW`: wait for the Crab Court to resolve it). The check runs in the same transaction as the role change, with the caller's user row locked so no new order can slip in between. Request bodies for this operation may be up to 4 MB for authenticated callers, so portfolios can carry uploaded images (`PortfolioSample.imageUrl`); every other request, and unauthenticated ones, keeps the 100 KB limit (`413` when exceeded).",
         "security": [{ "cookieAuth": [] }],
         "requestBody": {
           "required": true,
@@ -213,7 +301,10 @@
           "401": { "$ref": "#/components/responses/UnauthorizedError" },
           "403": { "$ref": "#/components/responses/ForbiddenError" },
           "409": { "$ref": "#/components/responses/ConflictError" },
-          "422": { "$ref": "#/components/responses/ValidationError" }
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
         }
       }
     },
@@ -234,14 +325,16 @@
             }
           },
           "404": { "$ref": "#/components/responses/NotFoundError" },
-          "422": { "$ref": "#/components/responses/ValidationError" }
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
         }
       },
       "patch": {
         "tags": ["Artists"],
         "operationId": "updateArtistProfile",
         "summary": "Update the authenticated artist's own profile and showcase",
-        "description": "Strictly enforces row-level ownership (`id === req.user.id`). Rejects MongoDB `$` operator keys.",
+        "description": "Strictly enforces row-level ownership (`id === req.user.id`). Rejects MongoDB `$` operator keys. `sellerOnly` switches the caller's own role between `ARTIST` and `BOTH` inside the same transaction; existing orders are unaffected and stay visible to both parties. `sellerOnly: true` is refused with `409` (`details[].field = \"sellerOnly\"`, nothing changes) while the caller still has open purchases as a client: orders awaiting a deposit (`PENDING_DEPOSIT`: cancel them first), orders whose deposit is paid but that are not completed (`SKETCH_REVIEW`, `IN_PROGRESS`, `AWAITING_FINAL_PAYMENT`: finish and pay them in full first), or an active dispute (`DISPUTED`, or a dispute still `OPEN` or `UNDER_REVIEW`: wait for the Crab Court to resolve it). The check runs in the same transaction as the role change, with the caller's user row locked so no new order can slip in between. Request bodies for this operation may be up to 4 MB for authenticated callers, so portfolios can carry uploaded images (`PortfolioSample.imageUrl`); every other request, and unauthenticated ones, keeps the 100 KB limit (`413` when exceeded). `commissionCap` sets or clears the auto-close limit (see `ArtistDetail.openForCommissions`).",
         "security": [{ "cookieAuth": [] }],
         "parameters": [{ "$ref": "#/components/parameters/ResourceIdParam" }],
         "requestBody": {
@@ -264,7 +357,11 @@
           "401": { "$ref": "#/components/responses/UnauthorizedError" },
           "403": { "$ref": "#/components/responses/ForbiddenError" },
           "404": { "$ref": "#/components/responses/NotFoundError" },
-          "422": { "$ref": "#/components/responses/ValidationError" }
+          "409": { "$ref": "#/components/responses/ConflictError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
         }
       }
     },
@@ -308,7 +405,9 @@
               }
             }
           },
-          "422": { "$ref": "#/components/responses/ValidationError" }
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
         }
       },
       "post": {
@@ -337,7 +436,10 @@
           "401": { "$ref": "#/components/responses/UnauthorizedError" },
           "403": { "$ref": "#/components/responses/ForbiddenError" },
           "409": { "$ref": "#/components/responses/ConflictError" },
-          "422": { "$ref": "#/components/responses/ValidationError" }
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
         }
       }
     },
@@ -369,7 +471,10 @@
           "401": { "$ref": "#/components/responses/UnauthorizedError" },
           "403": { "$ref": "#/components/responses/ForbiddenError" },
           "404": { "$ref": "#/components/responses/NotFoundError" },
-          "422": { "$ref": "#/components/responses/ValidationError" }
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
         }
       }
     },
@@ -401,7 +506,9 @@
           "401": { "$ref": "#/components/responses/UnauthorizedError" },
           "403": { "$ref": "#/components/responses/ForbiddenError" },
           "404": { "$ref": "#/components/responses/NotFoundError" },
-          "422": { "$ref": "#/components/responses/ValidationError" }
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
         }
       }
     },
@@ -410,7 +517,7 @@
         "tags": ["Orders"],
         "operationId": "listOrders",
         "summary": "List commission orders belonging to the authenticated user",
-        "description": "Row-level scoped strictly to orders where `client_id = req.user.id` or `artist_id = req.user.id`.",
+        "description": "Row-level scoped strictly to orders where `client_id = req.user.id` or `artist_id = req.user.id`. Orders the caller deleted are never listed. Orders the caller archived are listed only with `archived=true`, and only those then. Each item includes `parties` (public names of both sides).",
         "security": [{ "cookieAuth": [] }],
         "parameters": [
           {
@@ -423,6 +530,12 @@
             "name": "status",
             "in": "query",
             "schema": { "$ref": "#/components/schemas/OrderStatus" }
+          },
+          {
+            "name": "archived",
+            "in": "query",
+            "description": "false (default): the caller's orders that are not archived. true: only the orders the caller archived.",
+            "schema": { "type": "boolean", "default": false }
           },
           { "$ref": "#/components/parameters/PageParam" },
           { "$ref": "#/components/parameters/LimitParam" }
@@ -437,14 +550,16 @@
             }
           },
           "401": { "$ref": "#/components/responses/UnauthorizedError" },
-          "422": { "$ref": "#/components/responses/ValidationError" }
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
         }
       },
       "post": {
         "tags": ["Orders"],
         "operationId": "createOrder",
         "summary": "Create a new commission order",
-        "description": "Creates an order in `PENDING_DEPOSIT` inside a database transaction. `client_id` is derived strictly from `req.user.id`; `artist_id`, pricing split (`agreed_price_cents`, `deposit_amount_cents`, `final_amount_cents`), turnaround, update interval, and max revisions are snapshotted server-side from the selected active tier.",
+        "description": "Creates an order in `PENDING_DEPOSIT` inside a database transaction. Requires role `CLIENT` or `BOTH`; seller-only `ARTIST` accounts and `ADMIN` receive `403`. `client_id` is derived strictly from `req.user.id`; `artist_id`, pricing split (`agreed_price_cents`, `deposit_amount_cents`, `final_amount_cents`), turnaround, update interval, and max revisions are snapshotted server-side from the selected active tier. Returns `409` when the artist is not open for commissions, including when their auto-close limit (`commissionCap`) is reached; the artist profile row is locked `FOR UPDATE` while open orders are counted, so two concurrent orders can never overshoot the limit.",
         "security": [{ "cookieAuth": [] }],
         "requestBody": {
           "required": true,
@@ -467,7 +582,10 @@
           "403": { "$ref": "#/components/responses/ForbiddenError" },
           "404": { "$ref": "#/components/responses/NotFoundError" },
           "409": { "$ref": "#/components/responses/ConflictError" },
-          "422": { "$ref": "#/components/responses/ValidationError" }
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
         }
       }
     },
@@ -476,7 +594,7 @@
         "tags": ["Orders"],
         "operationId": "getOrderById",
         "summary": "Get full details of a commission order",
-        "description": "Strictly enforces BOLA authorization: requester must be the order's `client_id`, `artist_id`, or `ADMIN`. Any attached deliverable redacts `finalAssetKey` to `null` while `finalPaid` is `false` (unless requester is the artist).",
+        "description": "Strictly enforces BOLA authorization: requester must be the order's `client_id`, `artist_id`, or `ADMIN`. Any attached deliverable redacts `finalAssetKey` to `null` while `finalPaid` is `false` (unless requester is the artist). Includes `parties` (public names of both sides).",
         "security": [{ "cookieAuth": [] }],
         "parameters": [{ "$ref": "#/components/parameters/ResourceIdParam" }],
         "responses": {
@@ -491,14 +609,16 @@
           "401": { "$ref": "#/components/responses/UnauthorizedError" },
           "403": { "$ref": "#/components/responses/ForbiddenError" },
           "404": { "$ref": "#/components/responses/NotFoundError" },
-          "422": { "$ref": "#/components/responses/ValidationError" }
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
         }
       },
       "patch": {
         "tags": ["Orders"],
         "operationId": "transitionOrder",
         "summary": "Perform a role-authorized order state transition",
-        "description": "Executes transactional state transitions such as client sketch approval (`SKETCH_REVIEW` -> `IN_PROGRESS`) or pre-completion cancellation (`CANCELLED`). Strictly enforces BOLA ownership and valid state machine transitions.",
+        "description": "Executes transactional state transitions. `APPROVE_SKETCH` (client only, legacy): `SKETCH_REVIEW` -> `IN_PROGRESS`, and requires at least one `SKETCH` update on the order (`409` otherwise). New orders skip `SKETCH_REVIEW`: the sketch is posted before the deposit and paying the deposit moves the order straight to `IN_PROGRESS`, so `APPROVE_SKETCH` only applies to orders paid before the sketch-first workflow. `CANCEL` (client or artist): allowed only while `PENDING_DEPOSIT`; once the deposit is paid, cancellation returns `409` and the parties must open a dispute so the paid deposit is resolved by an admin. Strictly enforces BOLA ownership and valid state machine transitions.",
         "security": [{ "cookieAuth": [] }],
         "parameters": [{ "$ref": "#/components/parameters/ResourceIdParam" }],
         "requestBody": {
@@ -522,7 +642,29 @@
           "403": { "$ref": "#/components/responses/ForbiddenError" },
           "404": { "$ref": "#/components/responses/NotFoundError" },
           "409": { "$ref": "#/components/responses/ConflictError" },
-          "422": { "$ref": "#/components/responses/ValidationError" }
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      },
+      "delete": {
+        "tags": ["Orders"],
+        "operationId": "deleteOrder",
+        "summary": "Delete an order from your account",
+        "description": "Restricted to the order's client or artist (`client_id = req.user.id` or `artist_id = req.user.id`); `ADMIN` and everyone else get `403`, and an order the caller deleted gives `404`. It only affects the caller's own view: the other party's view is unchanged. Only for orders in `COMPLETED` or `CANCELLED`; any other status gives `409` while work or payment is still open. A `DISPUTED` order also gives `409`: it cannot be hidden until the Crab Court resolves the dispute (it can still be archived). Permanent for the caller: the order disappears from their list and every order route then gives them `404`. Runs in one transaction; when both parties have deleted an order on which no money moved, the order and its child records (updates, deliverable, disputes) are removed. Orders with payments stay stored for the other party and the funds ledger.",
+        "security": [{ "cookieAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/ResourceIdParam" }],
+        "responses": {
+          "204": { "description": "Deleted for the caller" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" },
+          "409": { "$ref": "#/components/responses/ConflictError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
         }
       }
     },
@@ -531,7 +673,7 @@
         "tags": ["Orders"],
         "operationId": "payOrderDeposit",
         "summary": "Pay the initial deposit for a commission order",
-        "description": "Restricted strictly to the order's client (`client_id = req.user.id`). Runs inside a PostgreSQL transaction: locks the order row (`FOR UPDATE`), verifies `status = 'PENDING_DEPOSIT'` and `deposit_paid = false`, marks `deposit_paid = true`, transitions status to `SKETCH_REVIEW`, and initializes `next_update_due_at` and `target_completion_at`.",
+        "description": "Restricted strictly to the order's client (`client_id = req.user.id`). Sketch-first: the artist must have posted at least one `SKETCH` update (the watermarked, reduced-resolution initial sketch) before the deposit can be paid; without one this returns `409` and nothing changes. Runs inside a PostgreSQL transaction: locks the order row (`FOR UPDATE`), verifies `status = 'PENDING_DEPOSIT'`, `deposit_paid = false` and that a `SKETCH` exists, then marks `deposit_paid = true` and `sketch_approved = true` (paying the deposit accepts the sketch), transitions status to `IN_PROGRESS`, and initializes `next_update_due_at` and `target_completion_at`. When `savedPaymentMethodId` is given it must belong to the paying user (`404` otherwise) and be unexpired (`422`). Payment source: `paymentSource = \"ACCOUNT_FUNDS\"` debits the client's balance (`409` `INSUFFICIENT_FUNDS` when it is too low, nothing changes); `CARD` (default) is a demo card payment. Either way, in the same transaction the amount is credited to the artist's balance and both ledgers get an entry (`PAYMENT` for the client, `PAYOUT` for the artist) with the order, stage and payment reference.",
         "security": [{ "cookieAuth": [] }],
         "parameters": [{ "$ref": "#/components/parameters/ResourceIdParam" }],
         "requestBody": {
@@ -555,7 +697,10 @@
           "403": { "$ref": "#/components/responses/ForbiddenError" },
           "404": { "$ref": "#/components/responses/NotFoundError" },
           "409": { "$ref": "#/components/responses/ConflictError" },
-          "422": { "$ref": "#/components/responses/ValidationError" }
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
         }
       }
     },
@@ -588,14 +733,16 @@
           "401": { "$ref": "#/components/responses/UnauthorizedError" },
           "403": { "$ref": "#/components/responses/ForbiddenError" },
           "404": { "$ref": "#/components/responses/NotFoundError" },
-          "422": { "$ref": "#/components/responses/ValidationError" }
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
         }
       },
       "post": {
         "tags": ["Updates"],
         "operationId": "createOrderUpdate",
         "summary": "Post a sketch, WIP progress, bonus WIP, or revision note to an order",
-        "description": "Supports unlimited artist WIP/sketch/bonus updates (`SKETCH`, `WIP_PROGRESS`, `BONUS_WIP`) and client revision requests (`REVISION_NOTE`, subject to `revisions_used < max_revisions_allowed`). `author_id` is derived strictly from `req.user.id`. Artist progress updates advance `next_update_due_at` inside a transaction.",
+        "description": "Supports unlimited artist WIP/sketch/bonus updates (`SKETCH`, `WIP_PROGRESS`, `BONUS_WIP`) and client revision requests (`REVISION_NOTE`, subject to `revisions_used < max_revisions_allowed`). `author_id` is derived strictly from `req.user.id`. Sketch-first workflow: while the order is `PENDING_DEPOSIT` the artist may post `SKETCH` updates only (the initial sketch the client sees before paying the deposit); every other update, and any update in `AWAITING_FINAL_PAYMENT`, `COMPLETED`, `DISPUTED` or `CANCELLED`, returns `409`. Artist progress updates in `SKETCH_REVIEW` or `IN_PROGRESS` advance `next_update_due_at` inside a transaction. A `REVISION_NOTE` may carry up to 5 reference pictures (`referenceImages`, plus `previewAssetUrl` counting toward the same limit). Request bodies for this operation may be up to 2 MB for authenticated callers so uploaded pictures fit; every other request keeps the 100 KB limit (`413` when exceeded).",
         "security": [{ "cookieAuth": [] }],
         "parameters": [{ "$ref": "#/components/parameters/ResourceIdParam" }],
         "requestBody": {
@@ -619,7 +766,10 @@
           "403": { "$ref": "#/components/responses/ForbiddenError" },
           "404": { "$ref": "#/components/responses/NotFoundError" },
           "409": { "$ref": "#/components/responses/ConflictError" },
-          "422": { "$ref": "#/components/responses/ValidationError" }
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
         }
       }
     },
@@ -628,7 +778,7 @@
         "tags": ["Deliverables"],
         "operationId": "payOrderFinal",
         "summary": "Pay the remaining final balance and unlock the final deliverable",
-        "description": "Restricted strictly to the order's client (`client_id = req.user.id`). Runs inside a PostgreSQL transaction: verifies `status = 'AWAITING_FINAL_PAYMENT'`, `deposit_paid = true`, `final_paid = false`, and that a deliverable exists; sets `final_paid = true`, transitions status to `COMPLETED`, records deliverable `released_at`, and increments `artist_profiles.completed_orders_count`.",
+        "description": "Restricted strictly to the order's client (`client_id = req.user.id`). Runs inside a PostgreSQL transaction: verifies `status = 'AWAITING_FINAL_PAYMENT'`, `deposit_paid = true`, `final_paid = false`, and that a deliverable exists; sets `final_paid = true`, transitions status to `COMPLETED`, records deliverable `released_at`, and increments `artist_profiles.completed_orders_count`. When `savedPaymentMethodId` is given it must belong to the paying user (`404` otherwise) and be unexpired (`422`). Payment source: `paymentSource = \"ACCOUNT_FUNDS\"` debits the client's balance (`409` `INSUFFICIENT_FUNDS` when it is too low, nothing changes); `CARD` (default) is a demo card payment. Either way, in the same transaction the amount is credited to the artist's balance and both ledgers get an entry (`PAYMENT` for the client, `PAYOUT` for the artist) with the order, stage and payment reference.",
         "security": [{ "cookieAuth": [] }],
         "parameters": [{ "$ref": "#/components/parameters/ResourceIdParam" }],
         "requestBody": {
@@ -652,7 +802,10 @@
           "403": { "$ref": "#/components/responses/ForbiddenError" },
           "404": { "$ref": "#/components/responses/NotFoundError" },
           "409": { "$ref": "#/components/responses/ConflictError" },
-          "422": { "$ref": "#/components/responses/ValidationError" }
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
         }
       }
     },
@@ -661,7 +814,7 @@
         "tags": ["Deliverables"],
         "operationId": "getOrderDeliverable",
         "summary": "Retrieve deliverable preview and gated final asset key",
-        "description": "Row-level authorized to the order's client, artist, or `ADMIN`. For clients, `finalAssetKey` is strictly gated (`null`, `unlocked: false`) until `final_paid = true`. Passing `requireUnlocked=true` before final payment returns `403 Forbidden`.",
+        "description": "Row-level authorized to the order's client, artist, or `ADMIN`. For clients and admins, `finalAssetKey`, `finalAssetUrl`, `finalFile` and `finalFileSha256` are strictly gated (`null`, `unlocked: false`) until the order is `COMPLETED` with `final_paid = true`. Passing `requireUnlocked=true` before final payment returns `403 Forbidden`.",
         "security": [{ "cookieAuth": [] }],
         "parameters": [
           { "$ref": "#/components/parameters/ResourceIdParam" },
@@ -684,14 +837,16 @@
           "401": { "$ref": "#/components/responses/UnauthorizedError" },
           "403": { "$ref": "#/components/responses/ForbiddenError" },
           "404": { "$ref": "#/components/responses/NotFoundError" },
-          "422": { "$ref": "#/components/responses/ValidationError" }
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
         }
       },
       "post": {
         "tags": ["Deliverables"],
         "operationId": "submitOrderDeliverable",
         "summary": "Upload watermarked preview and gated final asset key for an order",
-        "description": "Restricted strictly to the order's artist (`artist_id = req.user.id`). Runs inside a PostgreSQL transaction: verifies `status = 'IN_PROGRESS'` and `sketch_approved = true`, stores `watermark_preview_url` and `final_asset_key`, and transitions the order to `AWAITING_FINAL_PAYMENT`.",
+        "description": "Restricted strictly to the order's artist (`artist_id = req.user.id`). Runs inside a PostgreSQL transaction: verifies `status = 'IN_PROGRESS'` and `sketch_approved = true`, stores the watermarked preview and the final file (uploaded bytes with their SHA-256 and a server-generated `finalAssetKey`, or a private link, or a storage key), and transitions the order to `AWAITING_FINAL_PAYMENT`. Request bodies for this operation may be up to 12 MB for authenticated callers so an 8 MiB final image fits; every other request keeps the 100 KB limit (`413` when exceeded).",
         "security": [{ "cookieAuth": [] }],
         "parameters": [{ "$ref": "#/components/parameters/ResourceIdParam" }],
         "requestBody": {
@@ -715,7 +870,54 @@
           "403": { "$ref": "#/components/responses/ForbiddenError" },
           "404": { "$ref": "#/components/responses/NotFoundError" },
           "409": { "$ref": "#/components/responses/ConflictError" },
-          "422": { "$ref": "#/components/responses/ValidationError" }
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      }
+    },
+    "/api/orders/{id}/deliverable/file": {
+      "get": {
+        "tags": ["Deliverables"],
+        "operationId": "downloadOrderDeliverableFile",
+        "summary": "Download the uploaded final file (artist: any time; client: once paid in full)",
+        "description": "Restricted strictly to the order's client or artist (`client_id = req.user.id` or `artist_id = req.user.id`); `ADMIN` and everyone else get `403`. The order's artist (`artist_id = req.user.id`), who uploaded it, may view their own file at any time. The client (`client_id = req.user.id`) only once the order is `COMPLETED` with `final_paid = true`; before that the client gets `403` before anything about the file is revealed, and only ever sees the watermarked preview. Both conditions are enforced again in the SQL that reads the bytes. `404` when the deliverable was given as a link or storage key instead of an upload. Responds with the original uploaded bytes and `Cache-Control: private, no-store`, `X-Content-Type-Options: nosniff`, and `Content-Disposition` (`inline`, or `attachment` with `download=true`).",
+        "security": [{ "cookieAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/ResourceIdParam" },
+          {
+            "name": "download",
+            "in": "query",
+            "description": "When true, `Content-Disposition: attachment` so browsers save the file instead of showing it.",
+            "schema": { "type": "boolean", "default": false }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The final artwork, exactly as uploaded",
+            "headers": {
+              "Content-Disposition": {
+                "schema": { "type": "string" },
+                "description": "`inline` or `attachment`, with a filename"
+              },
+              "Cache-Control": {
+                "schema": { "type": "string", "enum": ["private, no-store"] }
+              }
+            },
+            "content": {
+              "image/png": { "schema": { "type": "string", "format": "binary" } },
+              "image/jpeg": { "schema": { "type": "string", "format": "binary" } },
+              "image/webp": { "schema": { "type": "string", "format": "binary" } },
+              "image/gif": { "schema": { "type": "string", "format": "binary" } }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
         }
       }
     },
@@ -739,14 +941,16 @@
           "401": { "$ref": "#/components/responses/UnauthorizedError" },
           "403": { "$ref": "#/components/responses/ForbiddenError" },
           "404": { "$ref": "#/components/responses/NotFoundError" },
-          "422": { "$ref": "#/components/responses/ValidationError" }
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
         }
       },
       "post": {
         "tags": ["Disputes"],
         "operationId": "openOrderDispute",
         "summary": "Open a dispute on a commission order",
-        "description": "Row-level authorized strictly to the order's client or artist (`opened_by_user_id` derived from `req.user.id`). Runs inside a PostgreSQL transaction: verifies no active dispute exists and order is in a disputable state, inserts the dispute (`OPEN`), and transitions `commission_orders.status` to `DISPUTED`.",
+        "description": "Row-level authorized strictly to the order's client or artist (`opened_by_user_id` derived from `req.user.id`). Runs inside a PostgreSQL transaction: verifies no active dispute exists and the order is in a disputable state (`SKETCH_REVIEW`, `IN_PROGRESS`, or `AWAITING_FINAL_PAYMENT`; `PENDING_DEPOSIT`, `COMPLETED`, `CANCELLED`, and `DISPUTED` return `409`), inserts the dispute (`OPEN`), and transitions `commission_orders.status` to `DISPUTED`.",
         "security": [{ "cookieAuth": [] }],
         "parameters": [{ "$ref": "#/components/parameters/ResourceIdParam" }],
         "requestBody": {
@@ -770,7 +974,304 @@
           "403": { "$ref": "#/components/responses/ForbiddenError" },
           "404": { "$ref": "#/components/responses/NotFoundError" },
           "409": { "$ref": "#/components/responses/ConflictError" },
-          "422": { "$ref": "#/components/responses/ValidationError" }
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      },
+      "patch": {
+        "tags": ["Disputes"],
+        "operationId": "resolveOrderDispute",
+        "summary": "Review or resolve the order's active dispute (ADMIN only)",
+        "description": "Restricted strictly to users with role `ADMIN` who are not a participant in the order (`403` otherwise). Runs inside a PostgreSQL transaction: locks the order (`FOR UPDATE`, must be `DISPUTED`) and its active dispute (`OPEN` or `UNDER_REVIEW`), then applies `resolutionStatus`:\n- `UNDER_REVIEW` (only from `OPEN`): dispute stays active, order stays `DISPUTED`.\n- `RESOLVED_RELEASE_TO_ARTIST` or `DISMISSED`: order resumes from its payment/milestone flags — `COMPLETED` if `final_paid`, else `AWAITING_FINAL_PAYMENT` if a deliverable exists, else `IN_PROGRESS` if `sketch_approved`, else `SKETCH_REVIEW`.\n- `RESOLVED_REFUND` or `RESOLVED_PARTIAL_REFUND`: order is closed as `CANCELLED`; the final asset stays locked unless `final_paid` is already true.\nTerminal resolutions record `resolved_by_admin_id = req.user.id` and `resolved_at`, and require `resolutionNotes`. No active dispute, or an invalid status transition, returns `409`.\n\nRefunds (`RESOLVED_REFUND`, `RESOLVED_PARTIAL_REFUND`) run in the same transaction: both wallets are locked (`FOR UPDATE`, in user-id order), the refunded amount is taken back from the artist's balance, and each paid stage goes back the way it was paid — to the buyer's CrabInk balance for `ACCOUNT_FUNDS`, or to the card for `CARD` (recorded in the ledger, balance unchanged). Each refund writes a `REFUND` ledger entry for both the buyer and the artist. If the artist's balance no longer covers the refund, nothing changes and the response is `409`.",
+        "security": [{ "cookieAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/ResourceIdParam" }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ResolveDisputeRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Dispute updated and order transitioned accordingly",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DisputeResolutionResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" },
+          "409": { "$ref": "#/components/responses/ConflictError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      }
+    },
+    "/api/payment-methods": {
+      "get": {
+        "tags": ["PaymentMethods"],
+        "operationId": "listPaymentMethods",
+        "summary": "List the signed-in user's saved payment methods",
+        "description": "Returns only rows where `user_id = req.user.id`, newest first. CLIENT, ARTIST and BOTH accounts may use this; ADMIN accounts get `403`.",
+        "security": [{ "cookieAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "The caller's saved payment methods",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SavedPaymentMethodListResponse"
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      },
+      "post": {
+        "tags": ["PaymentMethods"],
+        "operationId": "savePaymentMethod",
+        "summary": "Save card metadata for future checkouts",
+        "description": "The owner is always the session user; `user_id` is never read from the body. Card numbers (PAN) and security codes (CVV/CVC) are never accepted, stored, or returned. Any request body containing a `cardNumber`, `number`, `pan`, `cvv`, `cvc`, `securityCode` (or similar) key at any depth, or any string value containing a Luhn-valid 13–19 digit run, is rejected with `422` before any database access. At most 10 methods per user; saving the 11th or an identical card again gives `409`. ADMIN accounts get `403`.",
+        "security": [{ "cookieAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/SavePaymentMethodRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Saved",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SavedPaymentMethod" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" },
+          "409": { "$ref": "#/components/responses/ConflictError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      }
+    },
+    "/api/payment-methods/{id}": {
+      "delete": {
+        "tags": ["PaymentMethods"],
+        "operationId": "deletePaymentMethod",
+        "summary": "Remove one of your saved payment methods",
+        "description": "Deletes only when `id = $1 AND user_id = req.user.id`. Another user's method, or one that does not exist, gives `404` (existence is not revealed). ADMIN accounts get `403`.",
+        "security": [{ "cookieAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/ResourceIdParam" }],
+        "responses": {
+          "204": { "description": "Removed" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      }
+    },
+    "/api/orders/{id}/archive": {
+      "put": {
+        "tags": ["Orders"],
+        "operationId": "archiveOrder",
+        "summary": "Archive an order for yourself",
+        "description": "Restricted to the order's client or artist (`client_id = req.user.id` or `artist_id = req.user.id`); `ADMIN` and everyone else get `403`, and an order the caller deleted gives `404`. It only affects the caller's own view: the other party's view is unchanged. Only for orders in `COMPLETED`, `CANCELLED` or `DISPUTED`; any other status gives `409` while work or payment is still open. Archived orders leave the default list (`GET /api/orders?archived=true` shows them), stay fully viewable, and can be restored. Idempotent.",
+        "security": [{ "cookieAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/ResourceIdParam" }],
+        "responses": {
+          "200": {
+            "description": "Archived for the caller",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OrderArchiveState" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" },
+          "409": { "$ref": "#/components/responses/ConflictError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      },
+      "delete": {
+        "tags": ["Orders"],
+        "operationId": "unarchiveOrder",
+        "summary": "Restore an archived order to your list",
+        "description": "Restricted to the order's client or artist (`client_id = req.user.id` or `artist_id = req.user.id`); `ADMIN` and everyone else get `403`, and an order the caller deleted gives `404`. It only affects the caller's own view: the other party's view is unchanged. Idempotent: restoring an order that is not archived returns `archived: false`.",
+        "security": [{ "cookieAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/ResourceIdParam" }],
+        "responses": {
+          "200": {
+            "description": "Restored for the caller",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OrderArchiveState" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      }
+    },
+    "/api/wallet": {
+      "get": {
+        "tags": ["Wallet"],
+        "operationId": "getWallet",
+        "summary": "Your account funds balance (\"My Funds\")",
+        "description": "Row-level scoped to `user_id = req.user.id`. Signed-in `CLIENT`, `ARTIST` and `BOTH` accounts; `ADMIN` gets `403`.",
+        "security": [{ "cookieAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "The caller's balance",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Wallet" } }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      }
+    },
+    "/api/wallet/transactions": {
+      "get": {
+        "tags": ["Wallet"],
+        "operationId": "listWalletTransactions",
+        "summary": "Your funds activity: top-ups, payments and payouts",
+        "description": "Row-level scoped to `user_id = req.user.id`, newest first. Seller-only artists see their payouts here (\"Earnings & Payouts\"). `ADMIN` gets `403`.",
+        "security": [{ "cookieAuth": [] }],
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "Only entries of this kind.",
+            "schema": { "$ref": "#/components/schemas/WalletTransactionKind" }
+          },
+          { "$ref": "#/components/parameters/PageParam" },
+          { "$ref": "#/components/parameters/LimitParam" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated ledger entries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WalletTransactionListResponse"
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      }
+    },
+    "/api/wallet/top-ups": {
+      "post": {
+        "tags": ["Wallet"],
+        "operationId": "topUpWallet",
+        "summary": "Add funds to your balance (demo)",
+        "description": "For `CLIENT` and `BOTH` accounts (`ARTIST` and `ADMIN` get `403`). Runs in one PostgreSQL transaction: locks the caller's balance row, adds `amountCents` and records a `TOP_UP` ledger entry. A top-up that would take the balance above `maxBalanceCents` gives `409` and nothing changes. Demo only: no card is charged. The top-up is paid with a saved card (`savedPaymentMethodId`, owned by the caller) or a card entered for this top-up (`newCard`, metadata only); one of the two is required.",
+        "security": [{ "cookieAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/TopUpRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Funds added",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/TopUpResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" },
+          "409": { "$ref": "#/components/responses/ConflictError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      }
+    },
+    "/api/admin/disputes": {
+      "get": {
+        "tags": ["Disputes"],
+        "summary": "List active disputes for review (ADMIN only)",
+        "operationId": "listActiveDisputes",
+        "description": "Restricted to users with role `ADMIN`; everyone else gets `403`. Lists every active dispute (`OPEN` or `UNDER_REVIEW`), oldest first, with the order summary, both parties' public identities (never email addresses), the paid stages and how each was paid, and what each refund outcome would return. Read-only.",
+        "security": [{ "cookieAuth": [] }],
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Only disputes in this state. Defaults to both active states.",
+            "schema": { "type": "string", "enum": ["OPEN", "UNDER_REVIEW"] }
+          },
+          { "$ref": "#/components/parameters/PageParam" },
+          { "$ref": "#/components/parameters/LimitParam" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Active disputes, oldest first",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AdminDisputeQueueResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ForbiddenError" },
+          "422": { "$ref": "#/components/responses/ValidationError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
         }
       }
     }
@@ -876,6 +1377,59 @@
             }
           }
         }
+      },
+      "PayloadTooLargeError": {
+        "description": "Request body exceeds the 100 kB JSON limit",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ErrorResponse" },
+            "example": {
+              "error": {
+                "code": "PAYLOAD_TOO_LARGE",
+                "message": "Request body is too large."
+              }
+            }
+          }
+        }
+      },
+      "RateLimitedError": {
+        "description": "Too many requests. Authenticated traffic is limited per session user, anonymous traffic per client IP, with an additional per-IP ceiling. The `RateLimit` / `RateLimit-Policy` headers describe the current window.",
+        "headers": {
+          "RateLimit": {
+            "description": "Remaining quota and reset time for the current window",
+            "schema": { "type": "string" }
+          },
+          "RateLimit-Policy": {
+            "description": "Quota policy applied to this request",
+            "schema": { "type": "string" }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ErrorResponse" },
+            "example": {
+              "error": {
+                "code": "RATE_LIMITED",
+                "message": "Too many requests. Please try again later."
+              }
+            }
+          }
+        }
+      },
+      "InternalServerError": {
+        "description": "Unexpected server error. Internal details are never exposed; `requestId` correlates with server logs.",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ErrorResponse" },
+            "example": {
+              "error": {
+                "code": "INTERNAL_ERROR",
+                "message": "An unexpected error occurred.",
+                "requestId": "6f1c2a8e-3b0d-4f7a-9d55-1d2b3c4e5f60"
+              }
+            }
+          }
+        }
       }
     },
     "schemas": {
@@ -885,7 +1439,8 @@
       },
       "PublicRegistrationRole": {
         "type": "string",
-        "enum": ["CLIENT", "ARTIST", "BOTH"]
+        "description": "Public sign-up always creates a `CLIENT` account. `ARTIST` and `BOTH` are assigned only through artist onboarding (`POST /api/artists`) and switched with `PATCH /api/artists/{id}` (`sellerOnly`); `ADMIN` is never self-assigned. Any other value is rejected with `422`.",
+        "enum": ["CLIENT"]
       },
       "OrderStatus": {
         "type": "string",
@@ -897,7 +1452,8 @@
           "COMPLETED",
           "DISPUTED",
           "CANCELLED"
-        ]
+        ],
+        "description": "Sketch-first lifecycle: `PENDING_DEPOSIT` (request sent; the artist posts the initial sketch, then the client pays the 50% deposit) -> `IN_PROGRESS` -> `AWAITING_FINAL_PAYMENT` -> `COMPLETED`. `SKETCH_REVIEW` remains only for orders whose deposit was paid before the sketch-first workflow. `DISPUTED` pauses an order; `CANCELLED` ends it."
       },
       "OrderUpdateType": {
         "type": "string",
@@ -1028,8 +1584,20 @@
           "_id": { "type": "string" },
           "title": { "type": "string", "minLength": 1, "maxLength": 120 },
           "description": { "type": "string", "maxLength": 1000 },
-          "imageUrl": { "type": "string", "format": "uri" },
-          "thumbnailUrl": { "type": "string", "format": "uri", "nullable": true },
+          "imageUrl": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300000,
+            "pattern": "^(https?://[^\\s]+|data:image/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2})$",
+            "description": "Portfolio image: an `http(s)` URL, or an uploaded image as `data:image/(png|jpeg|webp|gif);base64,...` (at most 300000 characters, about 220 KB; the decoded bytes must match the declared image type). `javascript:`, SVG, `data:text/html` and any other scheme are rejected with `422`."
+          },
+          "thumbnailUrl": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 300000,
+            "pattern": "^(https?://[^\\s]+|data:image/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2})$",
+            "description": "Optional smaller version of `imageUrl`; same rules."
+          },
           "medium": { "type": "string", "minLength": 1, "maxLength": 60 },
           "tags": {
             "type": "array",
@@ -1188,7 +1756,10 @@
           "acceptingCommissions",
           "defaultUpdateDays",
           "gracePeriodDays",
-          "completedOrdersCount"
+          "completedOrdersCount",
+          "commissionCap",
+          "openCommissionsCount",
+          "openForCommissions"
         ],
         "properties": {
           "userId": { "type": "string", "format": "uuid" },
@@ -1202,7 +1773,23 @@
           "portfolioDocId": { "type": "string", "nullable": true },
           "mediums": { "type": "array", "items": { "type": "string" } },
           "tags": { "type": "array", "items": { "type": "string" } },
-          "startingPriceCents": { "type": "integer", "nullable": true }
+          "startingPriceCents": { "type": "integer", "nullable": true },
+          "commissionCap": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "nullable": true,
+            "description": "Auto-close limit: the most open commissions the artist takes at once, or `null` when auto-close is off. Open means any status except `COMPLETED` and `CANCELLED` (a `DISPUTED` order is paused, not finished), and orders that were already open when the limit was set count toward it."
+          },
+          "openCommissionsCount": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Commissions currently open for this artist (every status except `COMPLETED` and `CANCELLED`)."
+          },
+          "openForCommissions": {
+            "type": "boolean",
+            "description": "Whether new orders are accepted right now: `acceptingCommissions` is on and, when `commissionCap` is set, `openCommissionsCount` is below it. Computed on every read, so availability closes when the limit is reached and reopens by itself as soon as an order is completed or cancelled. `acceptingCommissions` stays the artist's own switch and is never changed automatically."
+          }
         }
       },
       "ArtistDetail": {
@@ -1220,7 +1807,10 @@
           "portfolioDocId",
           "tiers",
           "createdAt",
-          "updatedAt"
+          "updatedAt",
+          "commissionCap",
+          "openCommissionsCount",
+          "openForCommissions"
         ],
         "properties": {
           "userId": { "type": "string", "format": "uuid" },
@@ -1241,7 +1831,23 @@
             "items": { "$ref": "#/components/schemas/CommissionTier" }
           },
           "createdAt": { "type": "string", "format": "date-time" },
-          "updatedAt": { "type": "string", "format": "date-time" }
+          "updatedAt": { "type": "string", "format": "date-time" },
+          "commissionCap": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "nullable": true,
+            "description": "Auto-close limit: the most open commissions the artist takes at once, or `null` when auto-close is off. Open means any status except `COMPLETED` and `CANCELLED` (a `DISPUTED` order is paused, not finished), and orders that were already open when the limit was set count toward it."
+          },
+          "openCommissionsCount": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Commissions currently open for this artist (every status except `COMPLETED` and `CANCELLED`)."
+          },
+          "openForCommissions": {
+            "type": "boolean",
+            "description": "Whether new orders are accepted right now: `acceptingCommissions` is on and, when `commissionCap` is set, `openCommissionsCount` is below it. Computed on every read, so availability closes when the limit is reached and reopens by itself as soon as an order is completed or cancelled. `acceptingCommissions` stays the artist's own switch and is never changed automatically."
+          }
         }
       },
       "ArtistListResponse": {
@@ -1264,7 +1870,12 @@
           "acceptingCommissions": { "type": "boolean", "default": true },
           "defaultUpdateDays": { "type": "integer", "minimum": 1, "maximum": 90, "default": 7 },
           "gracePeriodDays": { "type": "integer", "minimum": 0, "maximum": 30, "default": 3 },
-          "showcase": { "$ref": "#/components/schemas/ArtistShowcaseInput" }
+          "showcase": { "$ref": "#/components/schemas/ArtistShowcaseInput" },
+          "sellerOnly": {
+            "type": "boolean",
+            "default": false,
+            "description": "`false` sets the account role to `BOTH` (sell and buy); `true` sets it to `ARTIST` (sell only), refused with `409` while the caller has open purchases."
+          }
         }
       },
       "UpdateArtistProfileRequest": {
@@ -1275,7 +1886,18 @@
           "acceptingCommissions": { "type": "boolean" },
           "defaultUpdateDays": { "type": "integer", "minimum": 1, "maximum": 90 },
           "gracePeriodDays": { "type": "integer", "minimum": 0, "maximum": 30 },
-          "showcase": { "$ref": "#/components/schemas/ArtistShowcaseInput" }
+          "showcase": { "$ref": "#/components/schemas/ArtistShowcaseInput" },
+          "sellerOnly": {
+            "type": "boolean",
+            "description": "Switches the account role: `true` → `ARTIST` (sell only), `false` → `BOTH` (sell and buy). Omit to leave the role unchanged. `true` is refused with `409` while the caller has open purchases."
+          },
+          "commissionCap": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "nullable": true,
+            "description": "Turns auto-close on with this limit of open commissions, or off with `null`. Omit to leave it unchanged. Orders already open count toward the limit, so a limit at or below `openCommissionsCount` closes availability immediately."
+          }
         }
       },
       "CommissionTier": {
@@ -1304,7 +1926,7 @@
           "basePriceCents": { "type": "integer", "minimum": 100, "maximum": 100000000 },
           "estimatedTurnaroundDays": { "type": "integer", "minimum": 1, "maximum": 365 },
           "updateIntervalDays": { "type": "integer", "minimum": 1, "maximum": 90 },
-          "maxRevisions": { "type": "integer", "minimum": 0, "maximum": 20 },
+          "maxRevisions": { "type": "integer", "minimum": 1, "maximum": 20 },
           "isActive": { "type": "boolean" },
           "createdAt": { "type": "string", "format": "date-time" },
           "updatedAt": { "type": "string", "format": "date-time" }
@@ -1328,7 +1950,12 @@
           "basePriceCents": { "type": "integer", "minimum": 100, "maximum": 100000000 },
           "estimatedTurnaroundDays": { "type": "integer", "minimum": 1, "maximum": 365 },
           "updateIntervalDays": { "type": "integer", "minimum": 1, "maximum": 90 },
-          "maxRevisions": { "type": "integer", "minimum": 0, "maximum": 20, "default": 2 },
+          "maxRevisions": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20,
+            "default": 2
+          },
           "isActive": { "type": "boolean", "default": true }
         }
       },
@@ -1342,7 +1969,7 @@
           "basePriceCents": { "type": "integer", "minimum": 100, "maximum": 100000000 },
           "estimatedTurnaroundDays": { "type": "integer", "minimum": 1, "maximum": 365 },
           "updateIntervalDays": { "type": "integer", "minimum": 1, "maximum": 90 },
-          "maxRevisions": { "type": "integer", "minimum": 0, "maximum": 20 },
+          "maxRevisions": { "type": "integer", "minimum": 1, "maximum": 20 },
           "isActive": { "type": "boolean" }
         }
       },
@@ -1418,7 +2045,11 @@
           "nextUpdateDueAt": { "type": "string", "format": "date-time", "nullable": true },
           "targetCompletionAt": { "type": "string", "format": "date-time", "nullable": true },
           "createdAt": { "type": "string", "format": "date-time" },
-          "updatedAt": { "type": "string", "format": "date-time" }
+          "updatedAt": { "type": "string", "format": "date-time" },
+          "parties": {
+            "allOf": [{ "$ref": "#/components/schemas/OrderParties" }],
+            "description": "The commissioner and the artist. Included by `listOrders` and `getOrderById` (only for orders the caller may already read); omitted by write operations."
+          }
         }
       },
       "CommissionOrderDetail": {
@@ -1432,8 +2063,13 @@
                 "nullable": true
               },
               "updatesCount": { "type": "integer", "minimum": 0 },
-              "hasActiveDispute": { "type": "boolean" }
-            }
+              "hasActiveDispute": { "type": "boolean" },
+              "archived": {
+                "type": "boolean",
+                "description": "True when the calling participant archived this order. Always false for admins."
+              }
+            },
+            "required": ["archived"]
           }
         ]
       },
@@ -1476,8 +2112,19 @@
             "type": "string",
             "minLength": 8,
             "maxLength": 128
+          },
+          "savedPaymentMethodId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Optional saved method to pay with. Must belong to the paying user (`user_id = req.user.id`), otherwise `404`; an expired saved method gives `422`."
+          },
+          "paymentSource": {
+            "allOf": [{ "$ref": "#/components/schemas/PaymentSource" }],
+            "default": "CARD",
+            "description": "How the payment is made. With `ACCOUNT_FUNDS` the amount is taken from the payer's balance inside the same transaction; `savedPaymentMethodId` is then not allowed (`422`), and a balance below the amount due gives `409` with `error.code = \"INSUFFICIENT_FUNDS\"` and nothing changes."
           }
-        }
+        },
+        "description": "Card numbers (PAN) and security codes (CVV/CVC) are never accepted, stored, or returned. Any request body containing a `cardNumber`, `number`, `pan`, `cvv`, `cvc`, `securityCode` (or similar) key at any depth, or any string value containing a Luhn-valid 13–19 digit run, is rejected with `422` before any database access. `paymentReference` therefore must not embed a card number."
       },
       "OrderListResponse": {
         "type": "object",
@@ -1494,14 +2141,34 @@
       "OrderUpdate": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["id", "orderId", "authorId", "updateType", "notes", "previewAssetUrl", "createdAt"],
+        "required": [
+          "id",
+          "orderId",
+          "authorId",
+          "updateType",
+          "notes",
+          "previewAssetUrl",
+          "createdAt",
+          "referenceImages"
+        ],
         "properties": {
           "id": { "type": "string", "format": "uuid" },
           "orderId": { "type": "string", "format": "uuid" },
           "authorId": { "type": "string", "format": "uuid" },
           "updateType": { "$ref": "#/components/schemas/OrderUpdateType" },
           "notes": { "type": "string", "minLength": 1, "maxLength": 5000 },
-          "previewAssetUrl": { "type": "string", "format": "uri", "nullable": true },
+          "previewAssetUrl": {
+            "type": "string",
+            "format": "uri",
+            "nullable": true,
+            "description": "An `http(s)://` address or a base64 `data:image` URL."
+          },
+          "referenceImages": {
+            "type": "array",
+            "maxItems": 5,
+            "items": { "$ref": "#/components/schemas/ReferenceImageSrc" },
+            "description": "Reference pictures in the order they were sent; empty when none."
+          },
           "createdAt": { "type": "string", "format": "date-time" }
         }
       },
@@ -1512,7 +2179,20 @@
         "properties": {
           "updateType": { "$ref": "#/components/schemas/OrderUpdateType" },
           "notes": { "type": "string", "minLength": 1, "maxLength": 5000 },
-          "previewAssetUrl": { "type": "string", "format": "uri", "nullable": true }
+          "previewAssetUrl": {
+            "type": "string",
+            "format": "uri",
+            "nullable": true,
+            "maxLength": 300000,
+            "pattern": "^(https?://|data:image/(png|jpeg|webp|gif);base64,)",
+            "description": "Single preview link (kept for existing callers): an `http(s)://` address or an uploaded base64 `data:image` URL. A `SKETCH` uploaded as a `data:image` URL must be a reduced-resolution preview, at most 1024 pixels on its longest side (`422` otherwise); the web app watermarks and downsizes it before upload."
+          },
+          "referenceImages": {
+            "type": "array",
+            "maxItems": 5,
+            "items": { "$ref": "#/components/schemas/ReferenceImageSrc" },
+            "description": "Up to 5 reference pictures for a `REVISION_NOTE` (`422` for any other update type). `previewAssetUrl` counts toward the same limit: together they may hold at most 5 pictures (`422` otherwise). Stored one row per picture in `order_update_images` (3NF, `update_id` FK to `order_updates`, `position` 0–4 unique per update)."
+          }
         }
       },
       "OrderUpdateListResponse": {
@@ -1539,48 +2219,89 @@
           "unlocked",
           "finalAssetKey",
           "createdAt",
-          "updatedAt"
+          "updatedAt",
+          "finalAssetUrl",
+          "finalFile"
         ],
         "properties": {
           "id": { "type": "string", "format": "uuid" },
           "orderId": { "type": "string", "format": "uuid" },
           "uploadedByArtistId": { "type": "string", "format": "uuid" },
-          "watermarkPreviewUrl": { "type": "string", "format": "uri" },
+          "watermarkPreviewUrl": {
+            "type": "string",
+            "format": "uri",
+            "description": "An `http(s)://` address or an uploaded, watermarked, reduced-resolution base64 `data:image` URL."
+          },
           "unlocked": {
             "type": "boolean",
-            "description": "True only when commission_orders.final_paid is true"
+            "description": "True only when `commission_orders.final_paid` is true and the order is `COMPLETED`."
           },
           "finalAssetKey": {
             "type": "string",
             "nullable": true,
-            "description": "Null for clients until final_paid is true"
+            "description": "Null for clients and admins until the order is `COMPLETED` with final_paid true."
           },
           "finalFileSha256": {
             "type": "string",
             "pattern": "^[0-9a-fA-F]{64}$",
-            "nullable": true
+            "nullable": true,
+            "description": "Null for clients and admins until the order is `COMPLETED` with final_paid true."
+          },
+          "finalAssetUrl": {
+            "type": "string",
+            "format": "uri",
+            "nullable": true,
+            "description": "The private link given with `finalAssetUrl`. Null for clients and admins until the order is `COMPLETED` with final_paid true, and null for uploaded or key-based deliverables."
+          },
+          "finalFile": {
+            "allOf": [{ "$ref": "#/components/schemas/DeliverableFile" }],
+            "nullable": true,
+            "description": "Present when the final file was uploaded (`finalImage`). Null for clients and admins until the order is `COMPLETED` with final_paid true. The bytes are served by `GET /api/orders/{id}/deliverable/file`."
           },
           "releasedAt": { "type": "string", "format": "date-time", "nullable": true },
           "createdAt": { "type": "string", "format": "date-time" },
           "updatedAt": { "type": "string", "format": "date-time" }
-        }
+        },
+        "description": "The private final file (uploaded bytes, `finalAssetKey`, `finalAssetUrl`, `finalFile`, `finalFileSha256`) is gated: clients and admins get `null` until `final_paid = true` (`COMPLETED`)."
       },
       "CreateDeliverableRequest": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["watermarkPreviewUrl", "finalAssetKey"],
+        "required": ["watermarkPreviewUrl"],
+        "description": "Exactly one way to provide the final file (`422` otherwise): `finalImage` (upload, recommended), `finalAssetUrl` (a private https link), or `finalAssetKey` (an existing storage key, kept for existing callers). With `finalImage` the server stores the bytes privately, computes `finalFileSha256` and generates `finalAssetKey` itself.",
         "properties": {
-          "watermarkPreviewUrl": { "type": "string", "format": "uri" },
+          "watermarkPreviewUrl": {
+            "type": "string",
+            "format": "uri",
+            "maxLength": 300000,
+            "pattern": "^(https?://|data:image/(png|jpeg|webp|gif);base64,)",
+            "description": "What the client sees before paying: an `http(s)://` address, or an uploaded watermarked preview as a base64 `data:image` URL whose bytes must match its type and that is at most 1024 pixels on its longest side (`422` otherwise). The web app generates it in the browser from the uploaded final file with the same CrabInk watermark used for sketches."
+          },
+          "finalImage": {
+            "type": "string",
+            "maxLength": 11184844,
+            "pattern": "^data:image/(png|jpeg|webp|gif);base64,",
+            "description": "The full-resolution final artwork as a base64 `data:image/png|jpeg|webp|gif` URL, at most 8 MiB (8388608 bytes) once decoded; the bytes must match the declared type (`422` otherwise). Stored privately in `order_deliverable_files` and only downloadable through `GET /api/orders/{id}/deliverable/file` after the final payment."
+          },
+          "finalAssetUrl": {
+            "type": "string",
+            "format": "uri",
+            "maxLength": 2048,
+            "pattern": "^https://",
+            "description": "Link fallback: a private `https://` address of the final file, revealed to the client only after the final payment."
+          },
           "finalAssetKey": {
             "type": "string",
             "minLength": 3,
             "maxLength": 512,
-            "description": "Private object storage key for the unwatermarked deliverable (must not contain '..')"
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9._-]+)*$",
+            "description": "Private object storage key for the unwatermarked deliverable: relative `/`-separated segments of `[A-Za-z0-9._-]` (no leading `/`, empty segments, `%`, `\\`, or whitespace), and must not contain '..'"
           },
           "finalFileSha256": {
             "type": "string",
             "pattern": "^[0-9a-fA-F]{64}$",
-            "nullable": true
+            "nullable": true,
+            "description": "Optional with `finalAssetUrl` or `finalAssetKey`. Not accepted with `finalImage` (`422`): the server computes it from the uploaded bytes."
           }
         }
       },
@@ -1629,6 +2350,44 @@
           "details": { "type": "string", "minLength": 10, "maxLength": 5000 }
         }
       },
+      "ResolveDisputeRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["resolutionStatus"],
+        "properties": {
+          "resolutionStatus": {
+            "type": "string",
+            "enum": [
+              "UNDER_REVIEW",
+              "RESOLVED_REFUND",
+              "RESOLVED_PARTIAL_REFUND",
+              "RESOLVED_RELEASE_TO_ARTIST",
+              "DISMISSED"
+            ],
+            "description": "`RESOLVED_RELEASE_TO_ARTIST` = artist wins (no money moves; the order resumes). `RESOLVED_REFUND` = client wins: every paid stage is refunded in full. `RESOLVED_PARTIAL_REFUND` = split: half of every paid stage is refunded (rounded down to the cent). `DISMISSED` = no change; the order resumes."
+          },
+          "resolutionNotes": {
+            "type": "string",
+            "minLength": 10,
+            "maxLength": 5000,
+            "description": "Required for every status except `UNDER_REVIEW`."
+          }
+        }
+      },
+      "DisputeResolutionResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["dispute", "order", "refunds"],
+        "properties": {
+          "dispute": { "$ref": "#/components/schemas/Dispute" },
+          "order": { "$ref": "#/components/schemas/CommissionOrder" },
+          "refunds": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/DisputeRefund" },
+            "description": "One entry per refunded stage. Empty unless `resolutionStatus` is `RESOLVED_REFUND` or `RESOLVED_PARTIAL_REFUND` and money was paid through the funds ledger."
+          }
+        }
+      },
       "OrderDisputeListResponse": {
         "type": "object",
         "additionalProperties": false,
@@ -1638,6 +2397,433 @@
           "items": {
             "type": "array",
             "items": { "$ref": "#/components/schemas/Dispute" }
+          }
+        }
+      },
+      "CardType": { "type": "string", "enum": ["CREDIT", "DEBIT"] },
+      "CardBrand": {
+        "type": "string",
+        "enum": ["VISA", "MASTERCARD", "AMEX", "DISCOVER", "OTHER"]
+      },
+      "SavedPaymentMethod": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Safe, non-sensitive card metadata. Stored in PostgreSQL table `saved_payment_methods` (3NF, `user_id` FK to `users`). The card number was Luhn-checked on the client and only its last four digits ever reach the server.",
+        "required": [
+          "id",
+          "cardType",
+          "brand",
+          "last4",
+          "expMonth",
+          "expYear",
+          "cardholderName",
+          "paymentRef",
+          "createdAt"
+        ],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "cardType": { "$ref": "#/components/schemas/CardType" },
+          "brand": { "$ref": "#/components/schemas/CardBrand" },
+          "last4": { "type": "string", "pattern": "^[0-9]{4}$" },
+          "expMonth": { "type": "integer", "minimum": 1, "maximum": 12 },
+          "expYear": { "type": "integer", "minimum": 2000, "maximum": 2100 },
+          "cardholderName": { "type": "string", "minLength": 2, "maxLength": 80 },
+          "paymentRef": {
+            "type": "string",
+            "pattern": "^pm_[A-Za-z0-9_]{8,60}$",
+            "description": "Opaque server-generated token reference; never derived from the card number."
+          },
+          "createdAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "SavePaymentMethodRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Metadata only. Card numbers (PAN) and security codes (CVV/CVC) are never accepted, stored, or returned. Any request body containing a `cardNumber`, `number`, `pan`, `cvv`, `cvc`, `securityCode` (or similar) key at any depth, or any string value containing a Luhn-valid 13–19 digit run, is rejected with `422` before any database access. The card must not be expired (end of `expMonth`/`expYear`, UTC).",
+        "required": [
+          "cardType",
+          "brand",
+          "last4",
+          "expMonth",
+          "expYear",
+          "cardholderName"
+        ],
+        "properties": {
+          "cardType": { "$ref": "#/components/schemas/CardType" },
+          "brand": { "$ref": "#/components/schemas/CardBrand" },
+          "last4": { "type": "string", "pattern": "^[0-9]{4}$" },
+          "expMonth": { "type": "integer", "minimum": 1, "maximum": 12 },
+          "expYear": { "type": "integer", "minimum": 2000, "maximum": 2100 },
+          "cardholderName": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 80,
+            "description": "Letters, spaces and . ' - only (no digits)."
+          }
+        }
+      },
+      "SavedPaymentMethodListResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["data"],
+        "properties": {
+          "data": {
+            "type": "array",
+            "maxItems": 10,
+            "items": { "$ref": "#/components/schemas/SavedPaymentMethod" }
+          }
+        }
+      },
+      "ReferenceImageSrc": {
+        "type": "string",
+        "maxLength": 300000,
+        "pattern": "^(https://|data:image/(png|jpeg|webp|gif);base64,)",
+        "description": "A reference picture: an `https://` address, or an uploaded image as a base64 `data:image/png|jpeg|webp|gif` URL whose bytes must match the declared type (`422` otherwise). At most 300000 characters."
+      },
+      "DeliverableFile": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["mimeType", "byteSize", "width", "height"],
+        "description": "Metadata of an uploaded final file (never its bytes).",
+        "properties": {
+          "mimeType": {
+            "type": "string",
+            "enum": ["image/png", "image/jpeg", "image/webp", "image/gif"]
+          },
+          "byteSize": { "type": "integer", "minimum": 1, "maximum": 8388608 },
+          "width": { "type": "integer", "minimum": 1 },
+          "height": { "type": "integer", "minimum": 1 }
+        }
+      },
+      "PaymentSource": {
+        "type": "string",
+        "enum": ["CARD", "ACCOUNT_FUNDS"],
+        "description": "`CARD`: a card payment (demo, only a reference is kept). `ACCOUNT_FUNDS`: paid from the payer's in-app balance."
+      },
+      "PaymentStage": {
+        "type": "string",
+        "enum": ["DEPOSIT", "FINAL"],
+        "description": "Which 50% of the order was paid."
+      },
+      "WalletTransactionKind": {
+        "type": "string",
+        "enum": ["TOP_UP", "PAYMENT", "PAYOUT", "REFUND"],
+        "description": "`TOP_UP`: funds added (+). `PAYMENT`: the user paid a deposit or final balance (−amount when paid with `ACCOUNT_FUNDS`, 0 when paid by card). `PAYOUT`: the artist was credited for a paid deposit or final balance (+). `REFUND`: money returned to the buyer after a Crab Court refund. On the buyer's entry `method` is where it went: `ACCOUNT_FUNDS` (+amount, back to the CrabInk balance) or `CARD` (0, refunded to the card that paid). On the artist's entry `method` is null and the amount was taken back from their balance (−amount)."
+      },
+      "Wallet": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "balanceCents",
+          "currency",
+          "canAddFunds",
+          "minTopUpCents",
+          "maxTopUpCents",
+          "maxBalanceCents"
+        ],
+        "properties": {
+          "balanceCents": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Current balance in cents. 0 when the user has never had funds."
+          },
+          "currency": { "type": "string", "enum": ["USD"] },
+          "canAddFunds": {
+            "type": "boolean",
+            "description": "True for `CLIENT` and `BOTH` accounts. Seller-only (`ARTIST`) accounts receive payouts but cannot add funds."
+          },
+          "minTopUpCents": { "type": "integer", "enum": [100] },
+          "maxTopUpCents": { "type": "integer", "enum": [100000] },
+          "maxBalanceCents": {
+            "type": "integer",
+            "enum": [1000000],
+            "description": "A top-up may not raise the balance above this (`409`). Payouts are not capped."
+          }
+        }
+      },
+      "WalletTransaction": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "kind",
+          "stage",
+          "method",
+          "amountCents",
+          "balanceChangeCents",
+          "orderId",
+          "pieceTitle",
+          "counterpartyName",
+          "paymentReference",
+          "createdAt"
+        ],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "kind": { "$ref": "#/components/schemas/WalletTransactionKind" },
+          "stage": {
+            "allOf": [{ "$ref": "#/components/schemas/PaymentStage" }],
+            "nullable": true,
+            "description": "Set for `PAYMENT`, `PAYOUT` and `REFUND`; null for `TOP_UP`."
+          },
+          "method": {
+            "allOf": [{ "$ref": "#/components/schemas/PaymentSource" }],
+            "nullable": true,
+            "description": "How a `PAYMENT` or `TOP_UP` was funded (`TOP_UP` is always `CARD`). For the buyer's `REFUND`, where the money went back to (the same method the stage was paid with). Null for `PAYOUT` and for the artist's side of a `REFUND`."
+          },
+          "amountCents": { "type": "integer", "minimum": 1 },
+          "balanceChangeCents": {
+            "type": "integer",
+            "description": "Effect on the balance: +amount for `TOP_UP`, `PAYOUT` and a `REFUND` to `ACCOUNT_FUNDS`; −amount for `PAYMENT` with `ACCOUNT_FUNDS` and for the artist's side of a `REFUND`; 0 for `PAYMENT` by card and a `REFUND` to `CARD`."
+          },
+          "orderId": { "type": "string", "format": "uuid", "nullable": true },
+          "pieceTitle": {
+            "type": "string",
+            "nullable": true,
+            "description": "The commission tier title of the paid order."
+          },
+          "counterpartyName": {
+            "type": "string",
+            "nullable": true,
+            "description": "Display name of the other party: the artist for a `PAYMENT` or the buyer's `REFUND`, the commissioner for a `PAYOUT` or the artist's `REFUND`."
+          },
+          "paymentReference": { "type": "string", "nullable": true },
+          "createdAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "WalletTransactionListResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items", "pagination"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/WalletTransaction" }
+          },
+          "pagination": { "$ref": "#/components/schemas/Pagination" }
+        }
+      },
+      "TopUpRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["amountCents", "paymentReference"],
+        "properties": {
+          "amountCents": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 100000,
+            "description": "$1.00 to $1,000.00 per top-up (the app offers $10, $20, $50 or a custom amount)."
+          },
+          "paymentReference": {
+            "type": "string",
+            "minLength": 4,
+            "maxLength": 128,
+            "description": "Demo payment reference; must not embed a card number."
+          },
+          "savedPaymentMethodId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Pay with a saved card. It must belong to the caller (`user_id = req.user.id`), otherwise `404`; an expired saved card gives `422`."
+          },
+          "newCard": {
+            "allOf": [{ "$ref": "#/components/schemas/TopUpCard" }],
+            "description": "Pay with a card entered for this top-up only."
+          }
+        },
+        "description": "Every top-up is paid by card: give exactly one of `savedPaymentMethodId` or `newCard` (neither, or both, gives `422`). Card numbers and security codes are never accepted: the same card-data rejection as `PaymentRequest` applies (`422`), which is why the entered card is sent as `newCard`: a key named `card` is itself refused as card data."
+      },
+      "TopUpResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["wallet", "transaction"],
+        "properties": {
+          "wallet": { "$ref": "#/components/schemas/Wallet" },
+          "transaction": { "$ref": "#/components/schemas/WalletTransaction" }
+        }
+      },
+      "OrderArchiveState": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["orderId", "archived"],
+        "properties": {
+          "orderId": { "type": "string", "format": "uuid" },
+          "archived": {
+            "type": "boolean",
+            "description": "Whether the order is archived for the calling user (the other party is unaffected)."
+          }
+        }
+      },
+      "UpdateCurrentUserRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["displayName"],
+        "description": "Fields the signed-in user may change about their own account. `username` and `email` are read-only and are rejected with `422` like any other unknown field.",
+        "properties": {
+          "displayName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100,
+            "description": "Trimmed before saving; must not be blank."
+          }
+        }
+      },
+      "OrderParty": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "username", "displayName", "hasArtistProfile"],
+        "description": "Public identity of one side of an order. Never includes the email address.",
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "username": { "type": "string" },
+          "displayName": { "type": "string" },
+          "hasArtistProfile": {
+            "type": "boolean",
+            "description": "True when `GET /api/artists/{id}` shows a public artist page for this user."
+          }
+        }
+      },
+      "OrderParties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["client", "artist"],
+        "properties": {
+          "client": { "$ref": "#/components/schemas/OrderParty" },
+          "artist": { "$ref": "#/components/schemas/OrderParty" }
+        }
+      },
+      "DisputeRefund": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["stage", "amountCents", "destination"],
+        "description": "Money returned to the buyer for one paid stage. The same amount is taken back from the artist's balance.",
+        "properties": {
+          "stage": { "$ref": "#/components/schemas/PaymentStage" },
+          "amountCents": { "type": "integer", "minimum": 1 },
+          "destination": {
+            "allOf": [{ "$ref": "#/components/schemas/PaymentSource" }],
+            "description": "`CARD`: refunded to the card that paid this stage (the CrabInk balance is unchanged). `ACCOUNT_FUNDS`: credited back to the buyer's CrabInk balance."
+          }
+        }
+      },
+      "OrderPaymentRecord": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["stage", "method", "amountCents", "paidAt"],
+        "description": "One paid stage of an order, from the funds ledger.",
+        "properties": {
+          "stage": { "$ref": "#/components/schemas/PaymentStage" },
+          "method": { "$ref": "#/components/schemas/PaymentSource" },
+          "amountCents": { "type": "integer", "minimum": 1 },
+          "paidAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "AdminDisputeOrderSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "status",
+          "briefSummary",
+          "pieceTitle",
+          "agreedPriceCents",
+          "depositAmountCents",
+          "finalAmountCents",
+          "depositPaid",
+          "finalPaid",
+          "hasDeliverable",
+          "createdAt"
+        ],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "status": { "$ref": "#/components/schemas/OrderStatus" },
+          "briefSummary": { "type": "string" },
+          "pieceTitle": { "type": "string", "description": "The commission tier title." },
+          "agreedPriceCents": { "type": "integer", "minimum": 100 },
+          "depositAmountCents": { "type": "integer", "minimum": 1 },
+          "finalAmountCents": { "type": "integer", "minimum": 1 },
+          "depositPaid": { "type": "boolean" },
+          "finalPaid": { "type": "boolean" },
+          "hasDeliverable": { "type": "boolean" },
+          "createdAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "DisputeRefundPreview": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["full", "partial"],
+        "description": "What each refund outcome would return, computed by the same rules `PATCH /api/orders/{id}/dispute` applies.",
+        "properties": {
+          "full": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/DisputeRefund" },
+            "description": "For `RESOLVED_REFUND`."
+          },
+          "partial": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/DisputeRefund" },
+            "description": "For `RESOLVED_PARTIAL_REFUND`."
+          }
+        }
+      },
+      "AdminDisputeQueueItem": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["dispute", "order", "parties", "payments", "refundPreview"],
+        "properties": {
+          "dispute": { "$ref": "#/components/schemas/Dispute" },
+          "order": { "$ref": "#/components/schemas/AdminDisputeOrderSummary" },
+          "parties": { "$ref": "#/components/schemas/OrderParties" },
+          "payments": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OrderPaymentRecord" },
+            "description": "Paid stages, deposit first. Card details are never included."
+          },
+          "refundPreview": { "$ref": "#/components/schemas/DisputeRefundPreview" }
+        }
+      },
+      "AdminDisputeQueueResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items", "pagination"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/AdminDisputeQueueItem" }
+          },
+          "pagination": { "$ref": "#/components/schemas/Pagination" }
+        }
+      },
+      "TopUpCard": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["cardType", "brand", "last4", "expMonth", "expYear"],
+        "description": "A card entered for this top-up only (not saved). Metadata only: the app checks the full number (Luhn), the expiry and the security code in the browser, and only these fields reach the server. The card must not be expired (end of `expMonth`/`expYear`, UTC), otherwise `422`.",
+        "properties": {
+          "cardType": { "$ref": "#/components/schemas/CardType" },
+          "brand": { "$ref": "#/components/schemas/CardBrand" },
+          "last4": { "type": "string", "pattern": "^[0-9]{4}$" },
+          "expMonth": { "type": "integer", "minimum": 1, "maximum": 12 },
+          "expYear": { "type": "integer", "minimum": 2000, "maximum": 2100 }
+        }
+      },
+      "ChangePasswordRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["currentPassword", "newPassword"],
+        "description": "Changes the signed-in user's own password. `newPassword` must differ from `currentPassword`.",
+        "properties": {
+          "currentPassword": {
+            "type": "string",
+            "format": "password",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "The password the account signs in with now."
+          },
+          "newPassword": {
+            "type": "string",
+            "format": "password",
+            "minLength": 12,
+            "maxLength": 72,
+            "description": "At least 12 characters and at most 72 bytes in UTF-8 (`422` otherwise; a password of 72 ASCII characters fits, fewer when it uses accented letters or emoji)."
           }
         }
       }

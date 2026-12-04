@@ -14,12 +14,13 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import bcrypt from 'bcrypt';
-import { query } from '../config/postgres.js';
-import { conflict, forbidden, unauthorized } from '../middleware/errorHandler.js';
+import { query, withTransaction } from '../config/postgres.js';
+import { HttpError, conflict, forbidden, unauthorized, validationError } from '../middleware/errorHandler.js';
 import { serializeUser } from './serializers.js';
 
 const MIN_BCRYPT_COST = 12;
-const PUBLIC_ROLES = new Set(['CLIENT', 'ARTIST', 'BOTH']);
+// Defense in depth: the controller already rejects other roles with 422.
+const PUBLIC_ROLES = new Set(['CLIENT']);
 
 function bcryptCost() {
   const configured = Number.parseInt(process.env.BCRYPT_COST ?? '', 10);
@@ -84,6 +85,49 @@ export async function registerUser({ email, username, displayName, password, rol
  * POST /api/auth/login
  * @returns {Promise<object>} serialized `User`
  */
+/**
+ * Renames the signed-in user. `userId` always comes from req.user.id; the row
+ * must still be active (a deactivated account gets 401, like requireAuth).
+ */
+export async function updateDisplayName(userId, displayName) {
+  const { rows } = await query(
+    `UPDATE users
+        SET display_name = $2
+      WHERE id = $1 AND is_active = TRUE
+  RETURNING id, email, username, display_name, role, is_active, created_at, updated_at`,
+    [userId, displayName],
+  );
+  if (!rows[0]) throw unauthorized();
+  return serializeUser(rows[0]);
+}
+
+/**
+ * PATCH /api/auth/password: the signed-in user's own row only (userId is
+ * always req.user.id). The row is locked so two changes can't interleave; the
+ * current password is checked with bcrypt.compare (via verifyPassword) and the
+ * new one is bcrypt-hashed (cost >= 12) before a parameterized UPDATE. The
+ * session cookie is not touched.
+ */
+export async function changePassword(userId, { currentPassword, newPassword }) {
+  if (newPassword === currentPassword) {
+    throw validationError([{ field: 'newPassword', issue: 'Must be different from your current password' }]);
+  }
+  const newHash = await hashPassword(newPassword);
+  await withTransaction(async (tx) => {
+    const { rows } = await tx.query(
+      'SELECT password_hash FROM users WHERE id = $1 AND is_active = TRUE FOR UPDATE',
+      [userId],
+    );
+    if (!rows[0]) throw unauthorized();
+    if (!(await verifyPassword(currentPassword, rows[0].password_hash))) {
+      throw new HttpError(401, 'INVALID_CURRENT_PASSWORD', 'Your current password is not correct.', [
+        { field: 'currentPassword', issue: 'Does not match the password on this account' },
+      ]);
+    }
+    await tx.query('UPDATE users SET password_hash = $2 WHERE id = $1', [userId, newHash]);
+  });
+}
+
 export async function loginUser({ email, password }) {
   const { rows } = await query(
     `SELECT id, email, username, display_name, password_hash, role, is_active, created_at, updated_at

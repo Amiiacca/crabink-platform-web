@@ -119,6 +119,21 @@ export function serializeShowcase(doc) {
   return out;
 }
 
+/**
+ * Auto-close: availability is derived, never stored. Open orders count toward
+ * the limit, so the artist closes at the limit and reopens as soon as one is
+ * completed or cancelled. Mirrors the SQL used by listArtists / createOrder.
+ */
+export function artistAvailability(row) {
+  const cap = row.commission_cap === null || row.commission_cap === undefined ? null : Number(row.commission_cap);
+  const open = Number(row.open_commissions_count ?? 0);
+  return {
+    commissionCap: cap,
+    openCommissionsCount: open,
+    openForCommissions: Boolean(row.accepting_commissions) && (cap === null || open < cap),
+  };
+}
+
 export function serializeArtistSummary(row, showcase) {
   return {
     userId: row.user_id,
@@ -130,6 +145,7 @@ export function serializeArtistSummary(row, showcase) {
     gracePeriodDays: Number(row.grace_period_days),
     completedOrdersCount: Number(row.completed_orders_count),
     portfolioDocId: row.portfolio_doc_id ?? null,
+    ...artistAvailability(row),
     mediums: Array.isArray(showcase?.mediums) ? showcase.mediums : [],
     tags: Array.isArray(showcase?.tags) ? showcase.tags : [],
     startingPriceCents:
@@ -150,6 +166,7 @@ export function serializeArtistDetail(row, showcase, tiers) {
     gracePeriodDays: Number(row.grace_period_days),
     completedOrdersCount: Number(row.completed_orders_count),
     portfolioDocId: row.portfolio_doc_id ?? null,
+    ...artistAvailability(row),
     showcase: serializeShowcase(showcase),
     tiers: tiers.map(serializeTier),
     createdAt: toIso(row.created_at),
@@ -185,6 +202,29 @@ export function serializeOrder(row) {
   };
 }
 
+/** Public identity of an order participant (never the email). */
+function serializeParty(row) {
+  return {
+    id: row.id,
+    username: row.username,
+    displayName: row.display_name,
+    hasArtistProfile: Boolean(row.has_artist_profile),
+  };
+}
+
+/**
+ * Adds `parties` to serialized orders from rows of ORDER_PARTIES_SQL. An order
+ * whose party row is missing is returned unchanged (parties is optional).
+ */
+export function withParties(orders, partyRows) {
+  const byId = new Map(partyRows.map((r) => [r.id, serializeParty(r)]));
+  return orders.map((o) => {
+    const client = byId.get(o.clientId);
+    const artist = byId.get(o.artistId);
+    return client && artist ? { ...o, parties: { client, artist } } : o;
+  });
+}
+
 export function serializeOrderUpdate(row) {
   return {
     id: row.id,
@@ -193,16 +233,18 @@ export function serializeOrderUpdate(row) {
     updateType: row.update_type,
     notes: row.notes,
     previewAssetUrl: row.preview_asset_url ?? null,
+    referenceImages: Array.isArray(row.reference_images) ? row.reference_images : [],
     createdAt: toIso(row.created_at),
   };
 }
 
 /**
- * Gate `finalAssetKey` and `finalFileSha256` strictly on `finalPaid === true`
- * unless the viewer is the owning artist.
+ * Gate `finalAssetKey`, `finalAssetUrl`, `finalFile` and `finalFileSha256`
+ * strictly on a COMPLETED order with `finalPaid === true`, unless the viewer is
+ * the owning artist. Fails closed: a missing `orderStatus` never unlocks.
  */
-export function serializeDeliverable(row, { finalPaid, viewerRole }) {
-  const unlocked = Boolean(finalPaid);
+export function serializeDeliverable(row, { finalPaid, orderStatus, viewerRole }) {
+  const unlocked = finalPaid === true && orderStatus === 'COMPLETED';
   const canSeeFinal = unlocked || viewerRole === 'artist';
   return {
     id: row.id,
@@ -212,6 +254,13 @@ export function serializeDeliverable(row, { finalPaid, viewerRole }) {
     unlocked,
     finalAssetKey: canSeeFinal ? row.final_asset_key : null,
     finalFileSha256: canSeeFinal ? (row.final_file_sha256 ?? null) : null,
+    finalAssetUrl: canSeeFinal ? (row.final_asset_url ?? null) : null,
+    finalFile: canSeeFinal && row.final_file ? {
+      mimeType: row.final_file.mimeType,
+      byteSize: Number(row.final_file.byteSize),
+      width: Number(row.final_file.width),
+      height: Number(row.final_file.height),
+    } : null,
     releasedAt: toIso(row.released_at),
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),

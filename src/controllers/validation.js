@@ -12,7 +12,8 @@ export const HTTP_URI_REGEX = /^https?:\/\/[^\s/$.?#].[^\s]*$/i;
 export const SHA256_REGEX = /^[0-9a-fA-F]{64}$/;
 export const FIELD_KEY_REGEX = /^[a-zA-Z][a-zA-Z0-9_]{1,49}$/;
 
-export const PUBLIC_ROLES = new Set(['CLIENT', 'ARTIST', 'BOTH']);
+// Public sign-up always creates CLIENT accounts; ARTIST/BOTH come from artist onboarding.
+export const PUBLIC_ROLES = new Set(['CLIENT']);
 export const ORDER_STATUSES = new Set([
   'PENDING_DEPOSIT',
   'SKETCH_REVIEW',

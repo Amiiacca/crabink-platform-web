@@ -16,7 +16,8 @@ import * as tierController from '../controllers/tierController.js';
 const router = Router();
 
 router.get('/', artistController.listArtists);
-router.post('/', requireAuth, requireRole('ARTIST'), artistController.createArtistProfile);
+// Artist onboarding: open to buyers too; the service sets the role to BOTH or ARTIST.
+router.post('/', requireAuth, requireRole('CLIENT', 'ARTIST'), artistController.createArtistProfile);
 router.get('/:id', artistController.getArtistById);
 router.patch('/:id', requireAuth, requireSelf({ param: 'id' }), artistController.updateArtistProfile);
 router.get('/:id/tiers', optionalAuth, tierController.listArtistTiers);

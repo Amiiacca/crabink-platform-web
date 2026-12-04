@@ -15,11 +15,11 @@ import express from 'express';
 import helmet from 'helmet';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
-import { rateLimit } from 'express-rate-limit';
+import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
 
 import { closePostgres, pingPostgres } from './config/postgres.js';
 import { closeMongo, connectMongo, pingMongo, rejectMongoOperators } from './config/mongodb.js';
-import { assertAuthConfig } from './middleware/auth.js';
+import { SESSION_COOKIE_NAME, assertAuthConfig, verifySessionToken } from './middleware/auth.js';
 import { forbidActorFields } from './middleware/bola.js';
 import { errorHandler, forbidden, notFoundHandler } from './middleware/errorHandler.js';
 import apiRouter from './routes/index.js';
@@ -29,12 +29,21 @@ dotenv.config({ quiet: true });
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
 /**
- * Parse CORS_ORIGIN (comma-separated) into a strict allowlist of origins.
+ * Allowlist source: CORS_ORIGIN, or CLIENT_ORIGIN when CORS_ORIGIN is unset/blank.
+ * (A fallback, not a union — one variable is always the single source of truth.)
+ */
+export function originAllowlistSource(env = process.env) {
+  const primary = typeof env.CORS_ORIGIN === 'string' ? env.CORS_ORIGIN.trim() : '';
+  return primary || env.CLIENT_ORIGIN;
+}
+
+/**
+ * Parse the comma-separated allowlist into a strict set of origins.
  * Throws on `*`, `null`, paths, or anything that is not a bare scheme://host[:port].
  */
-export function parseAllowedOrigins(raw = process.env.CORS_ORIGIN) {
+export function parseAllowedOrigins(raw = originAllowlistSource()) {
   if (!raw || !raw.trim()) {
-    throw new Error('CORS_ORIGIN must list at least one explicit origin');
+    throw new Error('CORS_ORIGIN (or CLIENT_ORIGIN) must list at least one explicit origin');
   }
   const origins = raw.split(',').map((o) => o.trim()).filter(Boolean);
   for (const origin of origins) {
@@ -67,11 +76,52 @@ function rateLimitHandler(req, res, _next, options) {
   });
 }
 
-/** General API throttle. */
+const RATE_WINDOW_MS = 15 * 60 * 1000;
+
+function positiveIntFromEnv(name, fallback) {
+  const value = Number.parseInt(process.env[name] ?? '', 10);
+  return Number.isInteger(value) && value > 0 ? value : fallback;
+}
+
+/** Per-15-minute quotas (tunable via env without code changes). */
+export const RATE_LIMITS = Object.freeze({
+  user: positiveIntFromEnv('RATE_LIMIT_USER_MAX', 1000), // per authenticated session user
+  anon: positiveIntFromEnv('RATE_LIMIT_ANON_MAX', 300),  // per IP, no valid session
+  ip: positiveIntFromEnv('RATE_LIMIT_IP_MAX', 3000),     // hard per-IP ceiling for all traffic
+});
+
+const RL_SUBJECT = Symbol('rateLimitSubject');
+
+/**
+ * User id from a cryptographically valid, unexpired session cookie, else null.
+ * Forged or tampered cookies fall back to IP keying, so clients cannot mint
+ * fresh buckets; the per-IP ceiling bounds multi-account quota multiplication.
+ */
+function rateLimitSubject(req) {
+  if (!(RL_SUBJECT in req)) {
+    req[RL_SUBJECT] = verifySessionToken(req.cookies?.[SESSION_COOKIE_NAME])?.sub ?? null;
+  }
+  return req[RL_SUBJECT];
+}
+
+/** General API throttle: keyed per session user when authenticated, per IP otherwise. */
 export const apiLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: 300,
+  windowMs: RATE_WINDOW_MS,
+  limit: (req) => (rateLimitSubject(req) ? RATE_LIMITS.user : RATE_LIMITS.anon),
+  keyGenerator: (req) => {
+    const subject = rateLimitSubject(req);
+    return subject ? `user:${subject}` : `ip:${ipKeyGenerator(req.ip, 56)}`;
+  },
   standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  handler: rateLimitHandler,
+});
+
+/** Abuse ceiling per IP across all identities (no headers, to keep apiLimiter's quota readable). */
+export const ipCeilingLimiter = rateLimit({
+  windowMs: RATE_WINDOW_MS,
+  limit: RATE_LIMITS.ip,
+  standardHeaders: false,
   legacyHeaders: false,
   ipv6Subnet: 56,
   handler: rateLimitHandler,
@@ -166,7 +216,8 @@ export function createApp({ allowedOrigins = parseAllowedOrigins() } = {}) {
         callback(null, Boolean(origin) && allowedOrigins.has(origin));
       },
       credentials: true,
-      methods: ['GET', 'POST', 'PATCH', 'OPTIONS'],
+      // PUT / DELETE: archiving and deleting orders, removing saved payment methods (docs/openapi.json).
+      methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
       allowedHeaders: ['Content-Type'],
       exposedHeaders: ['X-Request-Id', 'RateLimit', 'RateLimit-Policy'],
       maxAge: 600,
@@ -182,11 +233,41 @@ export function createApp({ allowedOrigins = parseAllowedOrigins() } = {}) {
     return next();
   });
 
-  app.use('/api', apiLimiter);
-  app.use(['/api/auth/login', '/api/auth/register'], authLimiter);
-
-  app.use(express.json({ limit: '100kb', strict: true, type: 'application/json' }));
+  // Cookies are parsed before rate limiting so authenticated traffic is keyed per user.
   app.use(cookieParser());
+  app.use('/api', ipCeilingLimiter);
+  app.use('/api', apiLimiter);
+  // Wrong current passwords count too, so a hijacked session can't guess the password.
+  app.use(['/api/auth/login', '/api/auth/register', '/api/auth/password'], authLimiter);
+
+  // Artist profile writes carry whole portfolios, which may include uploaded images
+  // (data:image URLs, docs/openapi.json PortfolioSample), so signed-in callers get 4 MB
+  // there. Everything else, and every unauthenticated request, keeps 100 KB. The
+  // general parser below skips bodies that were already parsed here.
+  const artistBodyParser = express.json({ limit: '4mb', strict: true, type: 'application/json' });
+  const generalBodyParser = express.json({ limit: '100kb', strict: true, type: 'application/json' });
+  const BODY_READ = Symbol('bodyRead');
+  app.use('/api/artists', (req, res, next) => {
+    if ((req.method !== 'POST' && req.method !== 'PATCH') || !rateLimitSubject(req)) return next();
+    req[BODY_READ] = true; // the stream is consumed here; never read it twice
+    return artistBodyParser(req, res, next);
+  });
+  // Order updates carry an uploaded sketch preview or up to 5 reference pictures
+  // (docs/openapi.json createOrderUpdate): 2 MB for signed-in callers.
+  const updateBodyParser = express.json({ limit: '2mb', strict: true, type: 'application/json' });
+  // Final pieces carry the full-resolution artwork (up to 8 MiB decoded, docs/openapi.json
+  // submitOrderDeliverable): 12 MB for signed-in callers.
+  const deliverableBodyParser = express.json({ limit: '12mb', strict: true, type: 'application/json' });
+  app.use('/api/orders', (req, res, next) => {
+    if (req.method !== 'POST' || !rateLimitSubject(req)) return next();
+    let parser = null;
+    if (/^\/[^/]+\/updates\/?$/.test(req.path)) parser = updateBodyParser;
+    else if (/^\/[^/]+\/deliverable\/?$/.test(req.path)) parser = deliverableBodyParser;
+    if (!parser) return next();
+    req[BODY_READ] = true;
+    return parser(req, res, next);
+  });
+  app.use((req, res, next) => (req[BODY_READ] ? next() : generalBodyParser(req, res, next)));
 
   // Input guards — run before every router
   app.use(rejectMongoOperators);

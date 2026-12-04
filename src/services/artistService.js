@@ -15,7 +15,7 @@
 import mongoose from 'mongoose';
 import { query, withTransaction } from '../config/postgres.js';
 import ArtistShowcase from '../models/mongoose/ArtistShowcase.js';
-import { conflict, forbidden, notFound, validationError } from '../middleware/errorHandler.js';
+import { HttpError, conflict, forbidden, notFound, validationError } from '../middleware/errorHandler.js';
 import {
   buildPagination,
   serializeArtistDetail,
@@ -23,7 +23,62 @@ import {
   serializeTier,
 } from './serializers.js';
 
-const ARTIST_ROLES = new Set(['ARTIST', 'BOTH']);
+// Who may start artist onboarding (ADMIN accounts never sell).
+const ONBOARDING_ROLES = new Set(['CLIENT', 'ARTIST', 'BOTH']);
+/** Role an artist account gets: seller-only, or selling and buying. */
+const sellingRole = (sellerOnly) => (sellerOnly ? 'ARTIST' : 'BOTH');
+
+// Open purchases the caller made as a client, by what still has to happen.
+const OPEN_PURCHASES_SQL = `
+SELECT COUNT(*) FILTER (WHERE o.status = 'PENDING_DEPOSIT')::int AS unpaid_deposit,
+       COUNT(*) FILTER (WHERE o.deposit_paid
+                          AND o.status IN ('SKETCH_REVIEW', 'IN_PROGRESS', 'AWAITING_FINAL_PAYMENT'))::int AS unpaid_final,
+       COUNT(*) FILTER (WHERE o.status = 'DISPUTED'
+                          OR EXISTS (SELECT 1 FROM disputes d
+                                      WHERE d.order_id = o.id
+                                        AND d.resolution_status IN ('OPEN', 'UNDER_REVIEW')))::int AS active_dispute
+  FROM commission_orders o
+ WHERE o.client_id = $1`;
+
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+/**
+ * A seller-only (ARTIST) account cannot buy, so it must not be left holding
+ * purchases it still owes something on. Call with the user row locked FOR
+ * UPDATE: createOrder takes it FOR SHARE, so no new order can slip in.
+ * Throws 409 with one detail per blocking reason.
+ */
+async function assertNoOpenPurchases(tx, userId) {
+  const { rows } = await tx.query(OPEN_PURCHASES_SQL, [userId]);
+  const open = rows[0] ?? {};
+  const details = [];
+  if (open.unpaid_deposit > 0) {
+    details.push({
+      field: 'sellerOnly',
+      issue: `UNPAID_DEPOSIT: you have ${plural(open.unpaid_deposit, 'order', 'orders')} waiting for a deposit. Cancel unpaid deposit orders first.`,
+    });
+  }
+  if (open.unpaid_final > 0) {
+    details.push({
+      field: 'sellerOnly',
+      issue: `AWAITING_FULL_PAYMENT: ${plural(open.unpaid_final, 'order is', 'orders are')} still in progress after the deposit. Wait until they are finished and paid in full.`,
+    });
+  }
+  if (open.active_dispute > 0) {
+    details.push({
+      field: 'sellerOnly',
+      issue: `ACTIVE_DISPUTE: ${plural(open.active_dispute, 'order has', 'orders have')} a dispute with the Crab Court. Wait until it is resolved.`,
+    });
+  }
+  if (details.length > 0) {
+    throw new HttpError(
+      409,
+      'CONFLICT',
+      'You can switch to seller-only once your own purchases are wrapped up.',
+      details,
+    );
+  }
+}
 const MAX_TEXT_MATCHES = 1000;
 
 // ---------------------------------------------------------------------------
@@ -81,6 +136,10 @@ WITH matches AS (
          u.display_name,
          ap.bio,
          ap.accepting_commissions,
+         ap.commission_cap,
+         oc.open_commissions_count,
+         (ap.accepting_commissions
+          AND (ap.commission_cap IS NULL OR oc.open_commissions_count < ap.commission_cap)) AS open_for_commissions,
          ap.default_update_days,
          ap.grace_period_days,
          ap.completed_orders_count,
@@ -96,8 +155,18 @@ WITH matches AS (
          END AS relevance
     FROM artist_profiles ap
     JOIN users u ON u.id = ap.user_id
+   -- Open = every status except COMPLETED / CANCELLED (idx_commission_orders_artist_open).
+   CROSS JOIN LATERAL (
+     SELECT COUNT(*)::int AS open_commissions_count
+       FROM commission_orders o
+      WHERE o.artist_id = ap.user_id
+        AND o.status NOT IN ('COMPLETED', 'CANCELLED')
+   ) oc
    WHERE u.is_active = TRUE
-     AND ($4::boolean IS NULL OR ap.accepting_commissions = $4::boolean)
+     -- acceptingCommissions filters on effective availability (openForCommissions).
+     AND ($4::boolean IS NULL
+          OR (ap.accepting_commissions
+              AND (ap.commission_cap IS NULL OR oc.open_commissions_count < ap.commission_cap)) = $4::boolean)
      AND ($3::uuid[] IS NULL OR ap.user_id = ANY ($3::uuid[]))
      AND (
            $1::text IS NULL
@@ -122,7 +191,7 @@ SELECT (SELECT COUNT(*)::int FROM matches) AS total_items,
        COALESCE((
          SELECT json_agg(p ORDER BY p.rn)
            FROM (SELECT *, ROW_NUMBER() OVER (
-                             ORDER BY relevance DESC, accepting_commissions DESC,
+                             ORDER BY relevance DESC, open_for_commissions DESC,
                                       completed_orders_count DESC, created_at DESC, user_id) AS rn
                    FROM matches
                   ORDER BY rn
@@ -182,6 +251,10 @@ export async function getArtistById(artistId) {
   const id = artistId.toLowerCase();
   const { rows } = await query(
     `SELECT ap.user_id, u.username, u.display_name, ap.bio, ap.accepting_commissions,
+            ap.commission_cap,
+            (SELECT COUNT(*)::int FROM commission_orders o
+              WHERE o.artist_id = ap.user_id
+                AND o.status NOT IN ('COMPLETED', 'CANCELLED')) AS open_commissions_count,
             ap.default_update_days, ap.grace_period_days, ap.completed_orders_count,
             ap.portfolio_doc_id, ap.created_at, ap.updated_at
        FROM artist_profiles ap
@@ -225,14 +298,16 @@ export async function createArtistProfile(userId, payload) {
   let createdDocId = null;
   try {
     await withTransaction(async (tx) => {
+      // FOR UPDATE: the role is changed below, in this same transaction.
       const userResult = await tx.query(
-        'SELECT role, is_active FROM users WHERE id = $1 FOR SHARE',
+        'SELECT role, is_active FROM users WHERE id = $1 FOR UPDATE',
         [id],
       );
       const user = userResult.rows[0];
-      if (!user || !user.is_active || !ARTIST_ROLES.has(user.role)) {
-        throw forbidden('An ARTIST or BOTH role is required to create an artist profile.');
+      if (!user || !user.is_active || !ONBOARDING_ROLES.has(user.role)) {
+        throw forbidden('A CLIENT, ARTIST or BOTH account is required to create an artist profile.');
       }
+      if (payload.sellerOnly === true) await assertNoOpenPurchases(tx, id);
 
       const inserted = await tx.query(
         `INSERT INTO artist_profiles (user_id, bio, accepting_commissions, default_update_days, grace_period_days)
@@ -250,6 +325,9 @@ export async function createArtistProfile(userId, payload) {
       if (inserted.rows.length === 0) {
         throw conflict('Artist profile already exists for this account.');
       }
+
+      // Onboarding unlocks selling: BOTH by default, ARTIST when seller-only.
+      await tx.query('UPDATE users SET role = $2 WHERE id = $1', [id, sellingRole(payload.sellerOnly === true)]);
 
       // No profile existed until this tx, so any showcase for this user is an
       // orphan from an earlier failed attempt — replace it, never merge it.
@@ -282,7 +360,8 @@ UPDATE artist_profiles
        accepting_commissions = COALESCE($3::boolean, accepting_commissions),
        default_update_days   = COALESCE($4::smallint, default_update_days),
        grace_period_days     = COALESCE($5::smallint, grace_period_days),
-       portfolio_doc_id      = COALESCE($6::varchar, portfolio_doc_id)
+       portfolio_doc_id      = COALESCE($6::varchar, portfolio_doc_id),
+       commission_cap        = CASE WHEN $7::boolean THEN $8::smallint ELSE commission_cap END
  WHERE user_id = $1`;
 
 /**
@@ -302,6 +381,13 @@ export async function updateArtistProfile(userId, payload) {
     );
     if (existing.rows.length === 0) throw notFound('Artist profile not found.');
 
+    // Seller-only switch: checked before any write (including the Mongo
+    // showcase), with the user row locked so no new order can slip in.
+    if (payload.sellerOnly === true) {
+      const user = await tx.query('SELECT role FROM users WHERE id = $1 FOR UPDATE', [id]);
+      if (user.rows[0]?.role === 'BOTH') await assertNoOpenPurchases(tx, id);
+    }
+
     let portfolioDocId = null;
     if (payload.showcase !== undefined) {
       const doc = await ArtistShowcase.findOneAndUpdate(
@@ -319,7 +405,19 @@ export async function updateArtistProfile(userId, payload) {
       payload.defaultUpdateDays ?? null,
       payload.gracePeriodDays ?? null,
       portfolioDocId,
+      payload.commissionCap !== undefined, // false: leave the auto-close limit as it is
+      payload.commissionCap ?? null, // null turns auto-close off
     ]);
+
+    // Seller-only switch: only ever between ARTIST and BOTH (never touches ADMIN).
+    // Existing orders are unaffected; ARTIST accounts just can't place new ones.
+    if (payload.sellerOnly !== undefined) {
+      const switched = await tx.query(
+        "UPDATE users SET role = $2 WHERE id = $1 AND role IN ('ARTIST', 'BOTH')",
+        [id, sellingRole(payload.sellerOnly)],
+      );
+      if (switched.rowCount === 0) throw forbidden('Only artist accounts can switch seller-only mode.');
+    }
   });
 
   return getArtistById(id);
